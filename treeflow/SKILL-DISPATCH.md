@@ -25,7 +25,7 @@ Run continuously until all beads are closed or user input is needed.
 When working from existing beads with no epic hierarchy, skip `phase-gate` and `phase-complete`. Phase files, epic context files, and phase-complete are not needed.
 
 **When an epic + phase hierarchy DOES exist but you gate phases with dedicated integration beads instead of `phase-complete`** (a valid, often-stronger pattern for live-verification builds), you still owe two things the phase machinery would have done for you:
-- **Run `tf.py spec-trace --spec {spec} --phase {N}` at each gate.** Integration beads verify behavior, but only spec-trace machine-checks spec coverage. Skipping it means coverage is never verified.
+- **Run `tf.py spec-trace --spec {spec} --phase {N}` at each gate — *if a spec file exists*.** Integration beads verify behavior, but only spec-trace machine-checks spec coverage. For bead-as-spec plans (contracts inlined per bead, no `spec.md`), spec-trace returns `{skipped:true}` with a warning — that is expected; rely on the integration beads instead. Only treat spec-trace as owed when the plan has a real spec of record.
 - **Emit a concise `phase-{N}.md` with a `## Key Interfaces` section** (or run `tf.py phase-summary`). `worker-prompt` reads these for downstream workers; without them it falls back to inlining the raw (ballooning) epic file — directly feeding the context-bloat problem. A short interfaces summary per phase keeps later prompts lean.
 
 **Wave-based orchestration pattern:**
@@ -39,9 +39,17 @@ When working from existing beads with no epic hierarchy, skip `phase-gate` and `
 
 **Default wave gating to build-only (or `-short`), never a full test run.** A bare test command (`go test ./...`, `pytest`, etc.) turns into a slow, costly **live** run when cloud env vars are set (`GOOGLE_CLOUD_PROJECT`, `ANTHROPIC_VERTEX_PROJECT_ID`, `AWS_PROFILE`, `OPENAI_API_KEY`) — minutes and real spend, easily blowing a 2-minute Bash timeout. `tf.py verify` is build-only by default and skips `--test-cmd` unless you pass `--live` (which also warns when cloud env is present). **Never chain a fast state op with a potentially multi-minute test in one Bash call** — e.g. do NOT run `notify … && verify --test-cmd "go test ./..." && ready`; the test can hang and take down the whole chain after `notify` already succeeded. Keep gates fast: `verify --build-cmd "go build ./..."` (or `--test-cmd "go test -short ./..." --live` when you deliberately want the short suite).
 
+**Live beads must ship a skip-guard.** Any bead whose AC requires a real external harness/service ("do not mock") MUST produce a test tagged for an opt-in group (`@pytest.mark.live` + a probe-and-skip, or the language equivalent) so the default `-m "not live"` gate stays green and spends nothing. Put this requirement in the worker prompt — WORKER-PROMPT.md § *Live-Test Skip-Guard* has the copy-paste recipe. Verify at the gate: the offline run is green and the `live` marker is registered.
+
 `wave-plan` handles file conflict analysis and active worker awareness automatically. Use section annotations (`Files (modifies): src/config.rs [StorageConfig]`) to enable fine-grained parallelism — beads modifying different sections of the same file are classified as `low_risk` and grouped into the same wave. If `wave-plan` feels heavyweight for a small ready set, `tf.py conflict-check --beads …` is the lighter path — it returns the same file-overlap classification without full wave grouping; either is acceptable.
 
 **Tracer-bullet first wave:** Prefer dispatching one complete vertical slice first (e.g., a single API endpoint with handler, service, and test) that validates the architecture. Run build + tests after Wave 1 before fanning out. This catches foundational mistakes before subsequent workers build on them.
+
+**Interface tracer for sibling-implementation waves:** When a wave is *N implementations of one role* (e.g. 6 source adapters under `sources/*.py`), file-level `conflict-check` will call them `safe` — distinct files, no overlap — yet they silently diverge on interface (the acs-weekly-report `gather()` signature break). `conflict-check` now flags these as `sibling_roles`. Before dispatching such a wave, do one of:
+- **(a) Land one reference implementation as an interface tracer** in its own wave, then let the rest follow its exact signature; or
+- **(b) Write the exact shared signature into `worker-context.md`** so every sibling conforms, and add a `Signature:` line to each bead (this also silences the `sibling_roles` flag).
+
+Never fan out sibling implementations without one of these — the downstream consumer cannot use divergent signatures uniformly.
 
 ### 1. Find Ready Work
 
@@ -72,7 +80,8 @@ python3 .beads/tf.py wave-plan --beads bead1,bead2,bead3
 - `modify_conflicts` — files both modified by 2+ beads (higher severity than create+modify)
 - `serial` — sets of beads that must be serialized due to hard file conflicts
 - `soft_deps` — `depends_on:` relationships (serialization constraints without blocking readiness)
-- `inferred` — beads where files were inferred from description text (no explicit `Files:` line)
+- `inferred` — beads where files were inferred from description **or title** text (no explicit `Files:` line)
+- `sibling_roles` — ≥3 beads each owning a distinct file in one role dir (e.g. `sources/*.py`). File-safe but interface-risky — see **Interface tracer for sibling-implementation waves** above. Land a tracer or write the shared signature before dispatching.
 
 Additional rules:
 1. **Same directory, different files** → safe with caution
@@ -85,6 +94,8 @@ Additional rules:
 
 ### 3. Select or Reuse Workers
 
+> **No persistent agents? (e.g. omp, or Claude Code without agent teams.)** Skip this section's reuse machinery — the `<details>` block, idle timeouts, `available` workers, "prefer freshest idle worker" — all of it is inert when workers are one-shot. Your only parallelism lever is **dispatch-time batching**: batch related small beads into one fresh worker (`worker-prompt --beads id1,id2`) and always spawn fresh. The Entry Protocol sets `sendmessage: false` in `worker-context.md` when this applies.
+
 **Default: spawn fresh workers.** Batching multiple tasks into one fresh worker (via `worker-prompt --beads id1,id2`) is almost always better than reusing a completed worker via SendMessage. Reuse is only valuable for follow-up tasks discovered *after* a worker finishes in the same domain.
 
 **Run sync before first dispatch** to retire stale workers from prior sessions:
@@ -96,7 +107,7 @@ python3 .beads/tf.py sync --ready-count {N}
 
 During the normal completion→dispatch flow, sync is optional — the `notify` response already provides worker state. Run sync again after anomalies (stalled workers, SendMessage failures, post-compaction).
 
-**Target: ≥1.5 tasks/worker with good batching.** If your worker count exceeds task count, you're over-spawning.
+**Target: ≥1.5 tasks/worker with good batching.** If your worker count exceeds task count, you're over-spawning. **Exception — sequential pipelines:** a linear dependency chain (gather → collate → synthesize → deliver) is a series of single-task phases; each phase is one worker by necessity and the ratio legitimately falls toward ~1.0. Don't treat <1.5 as a smell when the graph is a chain — confirm with `tf.py validate-graph` (a genuine chain shows up as `suspected_serial_chains` with no `[parallel]` mismatch). Batching only applies *within* a parallel wave.
 
 <details>
 <summary><strong>Advanced: Worker Reuse via SendMessage</strong></summary>

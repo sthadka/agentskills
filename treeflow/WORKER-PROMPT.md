@@ -158,3 +158,36 @@ python3 .beads/tf.py claim {bead_id}
 python3 .beads/tf.py worker-close {bead_id} --context-pct <N> --files <file1>,<file2> --summary "<what you did>"
 Fix any errors it reports. Done when it returns ok:true.
 ```
+
+## Live-Test Skip-Guard (for live-harness / live-service beads)
+
+When a bead requires a **real** external harness/service ("do not mock" — live LLM, live API, live DB), the test MUST be gated so the default gate (`-m "not live"`) stays green and never spends/hangs. Paste this pattern; do not re-derive it per bead.
+
+**pytest:**
+```python
+import pytest
+
+def _harness_available() -> bool:
+    """Cheap probe: round-trip the real harness and confirm it answers."""
+    try:
+        # e.g. send a trivial "PONG" prompt / ping the service with a short timeout
+        return probe_harness(timeout=10) == "PONG"
+    except Exception:
+        return False
+
+@pytest.mark.live
+@pytest.mark.skipif(not _harness_available(), reason="live harness unavailable")
+def test_synthesis_against_live_llm():
+    result = run_real_pipeline(...)
+    assert result.final_report  # real output, no mocks
+```
+
+Register the marker so `-m "not live"` filters it and strict-marker mode doesn't error — add to `pyproject.toml` (or `pytest.ini`):
+```toml
+[tool.pytest.ini_options]
+markers = ["live: hits real external services/harness; excluded by `-m 'not live'`"]
+```
+
+**Non-pytest langs:** same shape — tag the test for an opt-in group (Go build tag `//go:build live`, Rust `#[ignore]` + probe, Jest `describe.skipIf`) and probe-then-skip when the service is absent. The invariant: the default/offline test run MUST stay green with zero live spend.
+
+Report in your `worker-close --summary` that the live test is skip-guarded (e.g. "AC: live synthesis test added, `@pytest.mark.live` + probe-skip; offline suite green").

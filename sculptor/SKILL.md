@@ -224,7 +224,7 @@ When the user approves the document:
    - Implementation plan
    - Glossary (if one was built)
    - Decision tree (if one was captured)
-3. **Export beads plan** — Run `sculptor.py export-beads {idea-name}/` to generate `.beads/beads-graph.jsonl` and `invariants.md`, and to copy `glossary.md` and `decision-tree.md` (when present) into `.beads/`. These files are the handoff artifact for implementation — they travel with the idea directory when copied to a new project, and treeflow imports the glossary as a shared worker context layer.
+3. **Export beads plan** — Run `sculptor.py export-beads {idea-name}/` to generate `.beads/beads-graph.jsonl` and `invariants.md`, and to copy `spec.md`, `glossary.md`, and `decision-tree.md` (when present) into `.beads/`. These files are the handoff artifact for implementation — they travel with the idea directory when copied to a new project. `spec.md` travels so the plan's `Spec: spec.md §…` citations resolve and treeflow's `spec-trace` has a spec of record; treeflow imports the glossary as a shared worker context layer.
 4. **Commit**: `<idea-name>: finalize — polished artifacts and beads export`
 
 Proceed to Phase 7 once user approves.

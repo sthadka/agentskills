@@ -132,7 +132,13 @@ def _run(cmd: str, check: bool = False) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, shell=True, capture_output=True, text=True, check=check)
 
 
+_CAPTURE: "list | None" = None
+
+
 def _out(obj: dict) -> None:
+    if _CAPTURE is not None:
+        _CAPTURE.append(obj)
+        return
     print(json.dumps(obj, separators=(",", ":")))
 
 
@@ -460,10 +466,6 @@ def cmd_worker_close(args: argparse.Namespace) -> None:
         _out({"ok": False, "errors": errors})
         return
 
-    # Warn if summary doesn't mention acceptance criteria status
-    if args.summary and "AC:" not in args.summary and "acceptance" not in args.summary.lower():
-        warnings.append("summary missing AC status — include 'AC: <status>' to confirm all criteria met")
-
     # 2. Check last commit message for task/bead number anti-pattern
     r = _run("git log -1 --pretty=%s")
     msg = r.stdout.strip()
@@ -690,13 +692,17 @@ def cmd_notify(args: argparse.Namespace) -> None:
     # Multi-bead shorthand: notify worker --beads id1,id2
     notify_beads = getattr(args, "notify_beads", "") or ""
     if notify_beads:
+        global _CAPTURE
         bead_list = [b.strip() for b in notify_beads.split(",") if b.strip()]
-        results = []
-        for bid in bead_list:
-            args.bead_id = bid
-            args.notify_beads = ""
-            cmd_notify(args)
-            results.append(bid)
+        prev_capture, _CAPTURE = _CAPTURE, []
+        try:
+            for bid in bead_list:
+                args.bead_id = bid
+                args.notify_beads = ""
+                cmd_notify(args)
+        finally:
+            captured, _CAPTURE = _CAPTURE, prev_capture
+        _out({"ok": True, "worker": args.worker, "beads": bead_list, "results": captured})
         return
 
     reg, rp = _load_registry()
@@ -1300,11 +1306,15 @@ def cmd_conflict_check(args: argparse.Namespace) -> None:
     bead_soft_deps: dict[str, list[str]] = {}
     inferred: list[str] = []
     unparseable: list[str] = []
+    bead_titles: dict[str, str] = {}
+    bead_has_sig: set[str] = set()
     for bid in bead_ids:
         bead = _fetch_bead(bd, bid)
         if bead is None:
             continue
         desc = bead.get("description", "")
+        title = bead.get("title", "") or ""
+        bead_titles[bid] = title
         files = _extract_files_from_description(desc)
         if files:
             bead_files[bid] = files
@@ -1320,7 +1330,9 @@ def cmd_conflict_check(args: argparse.Namespace) -> None:
             if sec_map:
                 bead_sections[bid] = sec_map
         else:
-            files = _infer_files_from_description(desc)
+            # Fall back to inference from title + description — titles frequently
+            # carry the literal target path (e.g. "implement src/foo/jira.py").
+            files = _infer_files_from_description(f"{title}\n{desc}")
             if files:
                 bead_files[bid] = files
                 inferred.append(bid)
@@ -1330,6 +1342,10 @@ def cmd_conflict_check(args: argparse.Namespace) -> None:
         deps = [m.group(1).strip() for m in re.finditer(r"depends_on:\s*(.+?)(?:,|$)", desc, re.IGNORECASE)]
         if deps:
             bead_soft_deps[bid] = deps
+        # A shared-signature annotation suppresses the sibling-role warning —
+        # the siblings have an agreed interface to conform to.
+        if re.search(r"\b(Signature|Shared signature):", desc, re.IGNORECASE):
+            bead_has_sig.add(bid)
 
     # Build file → [bead_ids] map
     file_map: dict[str, list[str]] = {}
@@ -1403,6 +1419,32 @@ def cmd_conflict_check(args: argparse.Namespace) -> None:
                 serial_groups.append(sorted(set(bids)))
                 seen.update(bids)
         result["serial"] = serial_groups
+
+    # Sibling-implementation detection: N beads each owning a distinct file in a
+    # common role directory (e.g. src/.../sources/*.py). File-level conflict analysis
+    # reports these as "safe" because the files differ, but they silently diverge on
+    # interface (the acs-weekly-report gather() signature break). Flag them so the
+    # orchestrator lands an interface tracer or writes a shared signature first.
+    dir_beads: dict[str, set[str]] = {}
+    dir_files: dict[str, set[str]] = {}
+    for bid, files in bead_files.items():
+        for f in files:
+            d = os.path.dirname(f) or "."
+            dir_beads.setdefault(d, set()).add(bid)
+            dir_files.setdefault(d, set()).add(f)
+    sibling_roles = []
+    for d in sorted(dir_beads):
+        bids = dir_beads[d]
+        if len(bids) >= 3 and len(dir_files[d]) >= 3 and not bids <= bead_has_sig:
+            sibling_roles.append({
+                "role_dir": d,
+                "beads": sorted(bids),
+                "hint": "N implementations of one role — land one as an interface tracer "
+                        "first, or write the exact shared signature into worker-context.md "
+                        "(and add a `Signature:` line to each bead to silence this).",
+            })
+    if sibling_roles:
+        result["sibling_roles"] = sibling_roles
     _out(result)
 
 
@@ -1664,6 +1706,52 @@ def cmd_validate_graph(args: argparse.Namespace) -> None:
     ]
     result: dict = {"ok": True, "suspected_serial_chains": suspects, "chain_count": len(suspects)}
 
+    # Under-linked test/integration beads (inverse of the over-linearization check):
+    # a test/integration bead whose declared blockers omit producer beads for the
+    # modules it names in its own description. Such a bead is "ready" per the graph but
+    # would run against absent code (FEEDBACK-2026-10-02 #4).
+    TEST_SIG = re.compile(r"\b(tests?|integration|e2e|end-to-end|composes?|verif\w*|wires?)\b", re.I)
+    bead_stems: dict = {}   # producer bead -> {basename stems it owns}
+    for b in beads:
+        bid = b.get("id")
+        if (b.get("type") or b.get("issue_type") or "").lower() == "epic":
+            continue
+        desc = b.get("description", "") or ""
+        title = b.get("title", "") or ""
+        files = _extract_files_from_description(desc) or _infer_files_from_description(f"{title}\n{desc}")
+        stems = {Path(f).stem for f in files if len(Path(f).stem) >= 3}
+        if stems:
+            bead_stems[bid] = stems
+    under_linked = []
+    for b in beads:
+        bid = b.get("id")
+        title = b.get("title", "") or ""
+        desc = b.get("description", "") or ""
+        if (b.get("type") or b.get("issue_type") or "").lower() == "epic":
+            continue
+        if not TEST_SIG.search(title):
+            continue
+        text = f"{title}\n{desc}"
+        referenced = set()
+        for producer, stems in bead_stems.items():
+            if producer == bid:
+                continue
+            if any(re.search(rf"\b{re.escape(s)}\b", text) for s in stems):
+                referenced.add(producer)
+        declared = blockers.get(bid, set())
+        missing = sorted(referenced - declared)
+        if missing:
+            under_linked.append({
+                "bead": bid,
+                "title": title,
+                "declared_blockers": sorted(declared),
+                "suggested_blockers": missing,
+                "hint": "test/integration bead may run before the modules it exercises — "
+                        "add blocking edges with `tf.py dep <producer> " + bid + "`",
+            })
+    if under_linked:
+        result["under_linked"] = under_linked
+
     plan_path = getattr(args, "plan", "") or ""
     if plan_path:
         p = Path(plan_path)
@@ -1769,33 +1857,39 @@ def cmd_ready(args: argparse.Namespace) -> None:
     ready_beads = [b for b in ready_beads if b.get("type", "").lower() != "epic"]
     ready_ids = {b.get("id", "") for b in ready_beads}
 
-    # Supplement: open beads with no blockers that bd ready missed.
-    # bd list may not populate blocked_by reliably, so we fetch full
-    # details via bd show and check actual dependencies for open blockers.
-    r2 = _run(f"{bd} list --status=open --limit {BD_LIST_LIMIT} --json")
-    all_open = _parse_bd_json(r2.stdout)
+    # --fast: trust `bd ready` alone — skip the per-open-bead `bd show` supplement
+    # scan (one subprocess per open bead, the source of the ~15s latency in a tight
+    # dispatch loop). Faster but may miss beads `bd ready` silently caps
+    # (FEEDBACK-2026-10-02 #9).
+    fast = getattr(args, "fast", False)
     supplemented = 0
-    for b in all_open:
-        bid = b.get("id", "")
-        if bid in ready_ids:
-            continue
-        if b.get("type", "").lower() == "epic":
-            continue
-        blocked_by = b.get("blocked_by") or b.get("blockedBy") or []
-        if blocked_by:
-            continue
-        full = _fetch_bead(bd, bid)
-        if full:
-            deps = full.get("dependencies") or []
-            has_open_blocker = any(
-                d.get("dependency_type") == "blocks" and d.get("status") != "closed"
-                for d in deps if isinstance(d, dict)
-            )
-            if has_open_blocker:
+    if not fast:
+        # Supplement: open beads with no blockers that bd ready missed.
+        # bd list may not populate blocked_by reliably, so we fetch full
+        # details via bd show and check actual dependencies for open blockers.
+        r2 = _run(f"{bd} list --status=open --limit {BD_LIST_LIMIT} --json")
+        all_open = _parse_bd_json(r2.stdout)
+        for b in all_open:
+            bid = b.get("id", "")
+            if bid in ready_ids:
                 continue
-        ready_beads.append(b)
-        ready_ids.add(bid)
-        supplemented += 1
+            if b.get("type", "").lower() == "epic":
+                continue
+            blocked_by = b.get("blocked_by") or b.get("blockedBy") or []
+            if blocked_by:
+                continue
+            full = _fetch_bead(bd, bid)
+            if full:
+                deps = full.get("dependencies") or []
+                has_open_blocker = any(
+                    d.get("dependency_type") == "blocks" and d.get("status") != "closed"
+                    for d in deps if isinstance(d, dict)
+                )
+                if has_open_blocker:
+                    continue
+            ready_beads.append(b)
+            ready_ids.add(bid)
+            supplemented += 1
 
     # Trim each bead to essential fields only (token efficiency)
     _READY_KEYS = ("id", "title", "type", "priority", "parent", "status")
@@ -3125,7 +3219,17 @@ def cmd_spec_trace(args: argparse.Namespace) -> None:
     """Trace spec identifiers in the codebase — verify spec items are implemented."""
     spec_path = Path(args.spec)
     if not spec_path.exists():
-        _out({"ok": False, "error": f"spec not found: {args.spec}"})
+        # No spec of record (e.g. bead-as-spec plans where contracts are inlined in
+        # each bead). spec-trace cannot run, but it is advisory — degrade to a
+        # no-op-with-warning rather than a hard failure that blocks the gate
+        # (FEEDBACK-2026-10-02 #3).
+        _out({
+            "ok": True,
+            "skipped": True,
+            "spec": args.spec,
+            "warning": f"no spec file at {args.spec} — relying on bead contracts / "
+                       "integration beads for coverage; spec-trace skipped",
+        })
         return
 
     spec_text = spec_path.read_text()
@@ -3320,6 +3424,7 @@ def main() -> None:
     s = sub.add_parser("ready")
     s.add_argument("--newly-ready", action="store_true", default=False, dest="newly_ready")
     s.add_argument("--verbose", action="store_true", default=False)
+    s.add_argument("--fast", action="store_true", default=False)
 
     # recover (find orphaned in-progress beads)
     sub.add_parser("recover")

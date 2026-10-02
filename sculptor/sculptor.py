@@ -1592,7 +1592,9 @@ def cmd_export_beads(args: list[str]) -> int:
         inv_out.write_text(f'# Cross-worker Invariants\n\n{plan["invariants"]}\n')
 
     travel_files = []
-    for name in ('glossary.md', 'decision-tree.md'):
+    # spec.md travels so `Spec: spec.md §…` citations in beads resolve in the
+    # destination repo and treeflow's spec-trace has a spec of record.
+    for name in ('spec.md', 'glossary.md', 'decision-tree.md'):
         src = idea_dir / name
         if src.exists():
             (beads_dir / name).write_text(src.read_text())
@@ -1610,7 +1612,8 @@ def cmd_export_beads(args: list[str]) -> int:
     print(f'  {graph_out.relative_to(idea_dir)}  — bd create --graph input')
     if plan['invariants']:
         print(f'  .beads/invariants.md — cross-worker invariants')
-    travel_labels = {'glossary.md': 'shared domain glossary',
+    travel_labels = {'spec.md': 'technical spec (spec-trace reference)',
+                     'glossary.md': 'shared domain glossary',
                      'decision-tree.md': 'design decisions and rationale'}
     for name in travel_files:
         print(f'  .beads/{name} — {travel_labels[name]}')

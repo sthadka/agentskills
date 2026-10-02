@@ -1459,6 +1459,29 @@ class TestExportBeads:
         assert "SQLite" in tree_out.read_text()
         assert ".beads/decision-tree.md" in r["stdout"]
 
+    def test_copies_spec_when_present(self, idea_dir):
+        write_file(idea_dir / "plan.md", """\
+            # Implementation Plan: Spec Travel Test
+
+            ## Phase 1: Build
+            - [ ] 1.1: A
+              - AC: A done
+        """)
+        write_file(idea_dir / "spec.md", """\
+            # Technical Spec
+
+            ## CLI Surface
+            The `--date-a` flag selects the start date.
+        """)
+
+        r = sculptor(["export-beads", str(idea_dir)])
+        assert r["returncode"] == 0
+
+        spec_out = idea_dir / ".beads" / "spec.md"
+        assert spec_out.exists()
+        assert "--date-a" in spec_out.read_text()
+        assert ".beads/spec.md" in r["stdout"]
+
     def test_no_plan_file(self, idea_dir):
         r = sculptor(["export-beads", str(idea_dir)])
         assert r["returncode"] == 1

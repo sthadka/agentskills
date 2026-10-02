@@ -58,6 +58,7 @@ After running `/sculptor export-beads <idea-dir>`:
 2. `python3 .beads/tf.py init <project> --epic <epic-id>`
 3. `python3 .beads/tf.py ready`
 4. Copy `.beads/glossary.md` (if present) into the `## Domain Glossary` section of `worker-context.md` so every worker speaks one language.
+5. `export-beads` also copies `.beads/spec.md` (when the idea dir had one) so `Spec: spec.md §…` citations resolve and `tf.py spec-trace --spec .beads/spec.md` works at gates. If there is no `.beads/spec.md`, the plan is bead-as-spec — `spec-trace` returns `{skipped:true}` and you rely on integration beads for coverage (not an error).
 
 ### Routing
 

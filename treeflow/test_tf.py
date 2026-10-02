@@ -2727,40 +2727,31 @@ class TestStatusStalledAction:
 
 
 class TestWorkerCloseACWarning:
-    """Worker close should warn when summary doesn't mention AC status."""
+    """FEEDBACK #8 — the cosmetic 'summary missing AC' warning was pure noise and was
+    dropped. worker-close must not emit an AC warning regardless of summary wording;
+    the structured --ac-results path is the real enforcement."""
 
-    def test_warns_missing_ac_in_summary(self, workspace, bd_stub):
+    def _close(self, workspace, bd_stub, summary):
         tf(workspace, ["init", "test", "--bd-path", bd_stub])
         tf(workspace, ["dispatch", "w1", "bead-abc", "--skill", "code"],
            env={"CLAUDE_AGENT_NAME": "w1"})
-
         (workspace / "src.rs").write_text("fn main() {}")
         subprocess.run(["git", "add", "."], cwd=workspace, check=True)
         subprocess.run(["git", "commit", "-m", "feat: impl"], cwd=workspace, check=True)
+        return tf(workspace, ["worker-close", "bead-abc", "--context-pct", "50",
+                              "--files", "src.rs", "--summary", summary],
+                  env={"BD_STUB_RESPONSE": json.dumps([{"status": "closed"}]),
+                       "CLAUDE_AGENT_NAME": "w1"})
 
-        out = tf(workspace, ["worker-close", "bead-abc", "--context-pct", "50",
-                              "--files", "src.rs", "--summary", "did the thing"],
-                 env={"BD_STUB_RESPONSE": json.dumps([{"status": "closed"}]),
-                      "CLAUDE_AGENT_NAME": "w1"})
+    def test_no_ac_warning_without_ac(self, workspace, bd_stub):
+        out = self._close(workspace, bd_stub, "did the thing, no criteria mentioned")
         assert out["ok"] is True
-        assert any("AC" in w for w in out.get("warnings", []))
+        assert not any("AC" in w for w in out.get("warnings", []))
 
-    def test_no_ac_warning_when_present(self, workspace, bd_stub):
-        tf(workspace, ["init", "test", "--bd-path", bd_stub])
-        tf(workspace, ["dispatch", "w1", "bead-abc", "--skill", "code"],
-           env={"CLAUDE_AGENT_NAME": "w1"})
-
-        (workspace / "src.rs").write_text("fn main() {}")
-        subprocess.run(["git", "add", "."], cwd=workspace, check=True)
-        subprocess.run(["git", "commit", "-m", "feat: impl"], cwd=workspace, check=True)
-
-        out = tf(workspace, ["worker-close", "bead-abc", "--context-pct", "50",
-                              "--files", "src.rs", "--summary", "done. AC: all criteria met"],
-                 env={"BD_STUB_RESPONSE": json.dumps([{"status": "closed"}]),
-                      "CLAUDE_AGENT_NAME": "w1"})
+    def test_no_ac_warning_with_ac(self, workspace, bd_stub):
+        out = self._close(workspace, bd_stub, "done. AC: all criteria met")
         assert out["ok"] is True
-        ac_warnings = [w for w in out.get("warnings", []) if "AC" in w]
-        assert len(ac_warnings) == 0
+        assert not any("AC" in w for w in out.get("warnings", []))
 
 
 # ── Fix 4: Init Creates Worker Context Tests ──────────────────
@@ -4167,11 +4158,13 @@ class TestSpecTrace:
         assert "covered" in out or "partial" in out or "missing" in out
 
     def test_spec_trace_missing_file(self, workspace, bd_stub):
-        """spec-trace with nonexistent spec should return error."""
+        """FEEDBACK #3 — a missing spec is a graceful skip-with-warning, not a hard
+        failure (bead-as-spec plans have no spec.md but still gate on integration beads)."""
         tf(workspace, ["init", "test", "--bd-path", bd_stub])
         out = tf(workspace, ["spec-trace", "--spec", "/nonexistent/spec.md"])
-        assert out["ok"] is False
-        assert "not found" in out.get("error", "")
+        assert out["ok"] is True
+        assert out["skipped"] is True
+        assert "warning" in out
 
 
 # ── FEEDBACK-2026-09-02 acs-planning-service fixes ────────────
@@ -4421,3 +4414,133 @@ class TestContextHelpers:
         assert result.count("- gotcha") == 10
         assert "trimmed" in result
         assert "keep me" in result  # later section preserved
+
+
+# ── FEEDBACK-2026-10-02 fixes ───────────────────────────────────
+
+
+def _id_keyed_stub(workspace, mapping: dict, default='{}'):
+    """A bd stub that returns a different JSON blob depending on which id
+    appears in the argv — needed to give sibling beads distinct files."""
+    stub = workspace / ".beads" / "bd-idstub"
+    branches = "\n".join(
+        f'if [[ "$args" == *"{k}"* ]]; then cat <<\'EOF\'\n{v}\nEOF\n  exit 0; fi'
+        for k, v in mapping.items()
+    )
+    stub.write_text("#!/bin/bash\nargs=\"$*\"\n" + branches + f"\necho '{default}'\n")
+    stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+    return str(stub)
+
+
+class TestNotifyMultiBeadSingleOutput:
+    """FEEDBACK #10 — a batched notify must emit ONE JSON object, not N lines."""
+
+    def test_multi_bead_notify_single_json(self, workspace, bd_stub):
+        tf(workspace, ["init", "test", "--bd-path", bd_stub])
+        tf(workspace, ["dispatch", "w1", "bead-1", "--skill", "code"])
+        # tf() does json.loads on the WHOLE stdout; multiple JSON lines would raise
+        # and surface as {"_raw": ...}. A single consolidated object parses cleanly.
+        out = tf(workspace, [
+            "notify", "w1", "--beads", "bead-1,bead-2", "--context-pct", "50",
+        ], env={"BD_STUB_RESPONSE": json.dumps({"id": "bead-1", "status": "closed"})})
+        assert "_raw" not in out
+        assert out["ok"] is True
+        assert out["beads"] == ["bead-1", "bead-2"]
+        assert len(out["results"]) == 2
+
+
+class TestConflictCheckTitleInference:
+    """FEEDBACK #2 — infer target files from the bead title when no Files: line exists."""
+
+    def test_file_inferred_from_title(self, workspace, bd_stub):
+        tf(workspace, ["init", "test", "--bd-path", bd_stub])
+        bead = {"id": "bead-1", "title": "implement src/weekly/sources/jira.py adapter",
+                "description": "no files line here"}
+        out = tf(workspace, ["conflict-check", "--beads", "bead-1"],
+                 env={"BD_STUB_RESPONSE": json.dumps(bead)})
+        assert "unparseable" not in out
+        assert "inferred" in out and "bead-1" in out["inferred"]
+
+
+class TestConflictCheckSiblingRoles:
+    """FEEDBACK #1 — N impls of one role are file-safe but interface-risky."""
+
+    def test_sibling_roles_flagged(self, workspace, bd_stub):
+        tf(workspace, ["init", "test", "--bd-path", bd_stub])
+        stub = _id_keyed_stub(workspace, {
+            "bead-jira":   json.dumps({"id": "bead-jira",   "description": "Files: `src/sources/jira.py`"}),
+            "bead-github": json.dumps({"id": "bead-github", "description": "Files: `src/sources/github.py`"}),
+            "bead-slack":  json.dumps({"id": "bead-slack",  "description": "Files: `src/sources/slack.py`"}),
+        })
+        reg = load_registry(workspace); reg["bd_path"] = stub; save_registry(workspace, reg)
+        out = tf(workspace, ["conflict-check", "--beads", "bead-jira,bead-github,bead-slack"])
+        assert "sibling_roles" in out
+        roles = out["sibling_roles"]
+        assert roles[0]["role_dir"] == "src/sources"
+        assert set(roles[0]["beads"]) == {"bead-jira", "bead-github", "bead-slack"}
+
+    def test_signature_annotation_suppresses(self, workspace, bd_stub):
+        tf(workspace, ["init", "test", "--bd-path", bd_stub])
+        stub = _id_keyed_stub(workspace, {
+            "bead-jira":   json.dumps({"id": "bead-jira",   "description": "Signature: gather(scope). Files: `src/sources/jira.py`"}),
+            "bead-github": json.dumps({"id": "bead-github", "description": "Signature: gather(scope). Files: `src/sources/github.py`"}),
+            "bead-slack":  json.dumps({"id": "bead-slack",  "description": "Signature: gather(scope). Files: `src/sources/slack.py`"}),
+        })
+        reg = load_registry(workspace); reg["bd_path"] = stub; save_registry(workspace, reg)
+        out = tf(workspace, ["conflict-check", "--beads", "bead-jira,bead-github,bead-slack"])
+        assert "sibling_roles" not in out
+
+
+class TestValidateGraphUnderLinked:
+    """FEEDBACK #4 — a test bead whose blockers omit the modules it names."""
+
+    def test_under_linked_detected(self, workspace, bd_stub):
+        tf(workspace, ["init", "test", "--bd-path", bd_stub])
+        beads = [
+            {"id": "m1", "title": "implement models", "description": "Files: `src/models.py`"},
+            {"id": "c1", "title": "implement config", "description": "Files: `src/config.py`"},
+            {"id": "t1", "title": "integration test: foundation composes",
+             "description": "Exercise models and config together.\nFiles: `tests/test_foundation.py`",
+             "dependencies": [{"dependency_type": "blocks", "depends_on": "s0"}]},
+        ]
+        out = tf(workspace, ["validate-graph"],
+                 env={"BD_STUB_RESPONSE": json.dumps(beads)})
+        assert out["ok"] is True
+        ul = out.get("under_linked", [])
+        assert any(u["bead"] == "t1" for u in ul)
+        u = next(u for u in ul if u["bead"] == "t1")
+        assert set(u["suggested_blockers"]) >= {"m1", "c1"}
+
+    def test_well_linked_not_flagged(self, workspace, bd_stub):
+        tf(workspace, ["init", "test", "--bd-path", bd_stub])
+        beads = [
+            {"id": "m1", "title": "implement models", "description": "Files: `src/models.py`"},
+            {"id": "t1", "title": "test models module",
+             "description": "Test models.\nFiles: `tests/test_models.py`",
+             "dependencies": [{"dependency_type": "blocks", "depends_on": "m1"}]},
+        ]
+        out = tf(workspace, ["validate-graph"],
+                 env={"BD_STUB_RESPONSE": json.dumps(beads)})
+        assert not any(u["bead"] == "t1" for u in out.get("under_linked", []))
+
+
+class TestSpecTraceGraceful:
+    """FEEDBACK #3 — missing spec is a skip-with-warning, not a hard failure."""
+
+    def test_missing_spec_skipped(self, workspace, bd_stub):
+        tf(workspace, ["init", "test", "--bd-path", bd_stub])
+        out = tf(workspace, ["spec-trace", "--spec", "does-not-exist.md"])
+        assert out["ok"] is True
+        assert out["skipped"] is True
+        assert "warning" in out
+
+
+class TestReadyFast:
+    """FEEDBACK #9 — --fast skips the per-open-bead supplement scan."""
+
+    def test_fast_skips_supplement(self, workspace, bd_stub):
+        tf(workspace, ["init", "test", "--bd-path", bd_stub])
+        out = tf(workspace, ["ready", "--fast"],
+                 env={"BD_STUB_RESPONSE": json.dumps([])})
+        assert out["ok"] is True
+        assert out["supplemented"] == 0
