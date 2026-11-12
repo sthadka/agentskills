@@ -792,11 +792,19 @@ def cmd_notify(args: argparse.Namespace) -> None:
     if auto_retired:
         result["auto_retired"] = True
 
-    # Include bead status so orchestrator doesn't need a separate bd show call
-    result["bead_status"] = "unknown"
+    # Include bead status so orchestrator doesn't need a separate bd show call.
+    # Distinguish a failed lookup from a genuinely-open bead: a bare "unknown"
+    # reads like "still open" and tempts a redundant bd show. Retry once, then flag.
     bd = _bd(rp)
-    bead = _fetch_bead(bd, args.bead_id) or {}
-    result["bead_status"] = bead.get("status", "unknown")
+    bead = _fetch_bead(bd, args.bead_id)
+    if bead is None:
+        bead = _fetch_bead(bd, args.bead_id)
+    if bead is None:
+        result["bead_status"] = "unknown"
+        result["bead_fetch_failed"] = True
+        bead = {}
+    else:
+        result["bead_status"] = bead.get("status", "unknown")
 
     # Auto-generate summary from bead title if --summary was omitted
     if not args.summary and isinstance(bead, dict):

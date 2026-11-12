@@ -2330,6 +2330,27 @@ class TestNotifyBeadStatusDefault:
                  env={"BD_STUB_RESPONSE": json.dumps(bead)})
         assert out["bead_status"] == "closed"
 
+    def test_bead_fetch_failed_flag_on_lookup_failure(self, workspace, bd_stub):
+        """FEEDBACK jai #6 — a failed bd show must flag bead_fetch_failed, not
+        silently report 'unknown' (which reads like an open bead)."""
+        tf(workspace, ["init", "test", "--bd-path", bd_stub])
+        tf(workspace, ["dispatch", "w1", "bead-1", "--skill", "code"])
+        out = tf(workspace, ["notify", "w1", "bead-1", "--context-pct", "50"],
+                 env={"BD_STUB_RESPONSE": "not json", "BD_STUB_EXIT": "1"})
+        assert out["ok"] is True
+        assert out["bead_status"] == "unknown"
+        assert out["bead_fetch_failed"] is True
+
+    def test_no_fetch_failed_flag_on_success(self, workspace, bd_stub):
+        """A successful lookup must NOT set bead_fetch_failed."""
+        tf(workspace, ["init", "test", "--bd-path", bd_stub])
+        tf(workspace, ["dispatch", "w1", "bead-1", "--skill", "code"])
+        bead = [{"id": "bead-1", "status": "closed"}]
+        out = tf(workspace, ["notify", "w1", "bead-1", "--context-pct", "50"],
+                 env={"BD_STUB_RESPONSE": json.dumps(bead)})
+        assert out["bead_status"] == "closed"
+        assert "bead_fetch_failed" not in out
+
 
 # ── Sync Never-Notified Retirement Tests ──────────────────────
 
@@ -4544,3 +4565,66 @@ class TestReadyFast:
                  env={"BD_STUB_RESPONSE": json.dumps([])})
         assert out["ok"] is True
         assert out["supplemented"] == 0
+
+
+import re as _re
+
+SKILL_DIR = TF_PY.parent
+
+
+def _real_commands() -> set[str]:
+    """Subcommand names registered in tf.py's argparse (source of truth)."""
+    src = TF_PY.read_text()
+    return set(_re.findall(r'add_parser\(["\']([a-z][a-z0-9-]*)["\']\)', src))
+
+
+def _code_regions(text: str) -> list[str]:
+    """Fenced code blocks + inline backtick spans, so prose mentions of `tf.py`
+    (no command) don't register as command references."""
+    fenced = _re.findall(r"```.*?```", text, _re.S)
+    inline = _re.findall(r"`([^`\n]+)`", text)
+    return fenced + inline
+
+
+def _referenced_commands(text: str, real: set[str]) -> set[str]:
+    """tf.py <word> references inside code regions. Scans each region line-by-line
+    with same-line whitespace (a bare `\\s+` bridges across newlines/joined
+    regions and captures the next token) and strips shell comments (so prose
+    inside a `# ...` comment isn't read as a command)."""
+    out: set[str] = set()
+    for region in _code_regions(text):
+        for line in region.splitlines():
+            line = line.split("#", 1)[0]
+            out |= set(_re.findall(r"\btf\.py[ \t]+([a-z][a-z0-9-]+)", line))
+    return out
+
+
+class TestDocsCliDrift:
+    """FEEDBACK jai #3 — the reported validate-plan/wave-plan mismatch came from a
+    stale .beads/tf.py. Guard the command surface against doc drift."""
+
+    DOCS = ["COMMANDS.md", "SKILL.md", "SKILL-DISPATCH.md"]
+    # Commands every doc may name that are not argparse subcommands.
+    NON_COMMANDS = {"help"}
+
+    def test_docs_reference_only_real_commands(self):
+        real = _real_commands()
+        assert "validate-graph" in real and "wave-plan" in real  # sanity
+        offenders: dict[str, set[str]] = {}
+        for doc in self.DOCS:
+            text = (SKILL_DIR / doc).read_text()
+            bogus = _referenced_commands(text, real) - real - self.NON_COMMANDS
+            if bogus:
+                offenders[doc] = bogus
+        assert not offenders, f"docs reference non-existent tf.py commands: {offenders}"
+
+    def test_core_commands_documented_in_commands_md(self):
+        real = _real_commands()
+        documented = _referenced_commands((SKILL_DIR / "COMMANDS.md").read_text(), real)
+        core = {
+            "init", "ready", "dispatch", "notify", "worker-close", "phase-complete",
+            "wave-plan", "conflict-check", "close", "dep", "import-graph",
+            "validate-graph", "worker-prompt", "status", "sync",
+        }
+        missing = core - documented
+        assert not missing, f"core commands missing from COMMANDS.md: {missing}"

@@ -24,8 +24,8 @@ This skill runs in **two phases**. **Planning** produces the beads graph and con
 5. **Layered context** — workers receive structured context layers (project > epic > feature > task), not a monolithic blob. See [CONTEXT-MANAGEMENT.md](CONTEXT-MANAGEMENT.md).
 6. **Respect file boundaries** — never spawn parallel workers that would write to the same files.
 7. **Batch-first, JSON-compact** — always use `--json | jq -c` for `bd` commands. `tf.py` output is already compact. **Prefer `tf.py close` and `tf.py dep`** over raw `bd close --json | jq` and `bd dep` — they normalize output and handle edge cases.
-8. **Workers close via `tf.py`** — workers call `python3 .beads/tf.py worker-close` which validates commits, closes the bead, and verifies. They still use `bd update` to claim and `bd create` for discovered work. If a worker completes without calling `worker-close`, `tf.py notify` auto-closes the bead with `--force` — the orchestrator won't get stuck, but commit validation is skipped.
-9. **Right-size dispatch** — don't spawn workers for trivial tasks. Batch small related tasks into one worker assignment. Each worker spawn has overhead.
+8. **Workers close via `tf.py`** — workers call `python3 .beads/tf.py worker-close` which validates commits, closes the bead, and verifies. They still use `bd update` to claim and `bd create` for discovered work. If a worker completes without calling `worker-close`, `tf.py notify` auto-closes the bead with `--force` — the orchestrator won't get stuck, but commit validation is skipped. **Discovered out-of-scope work:** file it with `tf.py discover` (records a non-blocking `discovered-from` dependency) or as a *sibling* of the epic. Never `bd create --parent <in-flight-epic>` for follow-ups — open children block `bd close <epic>`. If deferred children remain at the finish line, close the epic with `bd close <epic> --force` and note the deferred work.
+9. **Right-size by context budget** — don't spawn workers for trivial tasks. Batch related tasks into one worker until its *estimated* context reaches ~60–70% of the model window — not a fixed task count. A single bead that builds a new subsystem + tests can be a whole worker; several tiny beads are one worker. `tf.py init --context-cap` stores the budget. Each worker spawn has overhead.
 10. **All state through `tf.py`** — never edit `registry.json` manually. All worker state, notifications, and phase gates go through `tf.py` subcommands.
 
 ## Token Efficiency
@@ -82,28 +82,33 @@ Trust the plan: a prior planning session already explored the codebase. Workers 
 
 ## Entry Protocol
 
+### Harness Verbs (dispatch ≠ spawn)
+
+`tf.py dispatch` only **records** state in `registry.json` — it never launches an agent. Spawning, messaging, and completion delivery are **harness verbs** you supply:
+
+| Abstract verb | omp | Claude Code |
+|---|---|---|
+| spawn worker | `task` tool (background) | Agent tool / Task |
+| SendMessage (reuse/follow-up) | `write agent://<id>` | SendMessage |
+| task-notification (completion) | `wait` delivery | notification event |
+
+A worker lifecycle is always: `tf.py worker-prompt` (assemble) → **harness spawn** → `tf.py dispatch` (record) → worker runs → **harness notification** → `tf.py notify` (reconcile). `dispatch` without a preceding harness spawn records a worker that will never run.
+
 ### Check Worker Reuse Support
 
-Run `ToolSearch: "SendMessage"`.
+Worker **reuse** (re-targeting a finished worker for a follow-up) needs persistent, addressable agents via SendMessage.
 
-**If SendMessage is found:** worker reuse and follow-ups are available. Proceed normally.
+**omp, and Claude Code without agent teams:** no persistent agents. Set `sendmessage: false` in `worker-context.md` under Known Gotchas and skip the reuse decision tree ([SKILL-DISPATCH.md](SKILL-DISPATCH.md) §3) for the whole session — always spawn fresh workers. Batching related small beads into one fresh worker (`worker-prompt --beads id1,id2`) is then your only parallelism lever.
 
-**If SendMessage is NOT found:** warn the user:
-> SendMessage is not available. Worker reuse and follow-ups are disabled — all workers will be single-use.
->
-> To enable worker reuse, add this to your Claude Code settings.json (user or project level):
+**Claude Code with agent teams enabled:** reuse and follow-ups are available — proceed normally. To enable, add to settings.json (user or project level):
 > ```json
 > { "env": { "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1" } }
 > ```
-> Or set the environment variable before launching: `export CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`
->
-> Then restart Claude Code. See https://code.claude.com/docs/en/agent-teams.md for details.
-
-Note `sendmessage: false` in `worker-context.md` under Known Gotchas. Skip the reuse decision tree (section 3) for the entire session — always spawn fresh workers.
+> or `export CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` before launching, then restart Claude Code. See https://code.claude.com/docs/en/agent-teams.md.
 
 ### Sync on Resume
 
-When resuming a session (workers may already exist) or after any anomaly, run `python3 .beads/tf.py sync` before dispatching — it auto-retires stale workers and surfaces reuse candidates. A brand-new plan with no prior workers/registry skips this: a first-ever dispatch needs no sync.
+When resuming a session (workers may already exist) or after any anomaly, run `python3 .beads/tf.py sync` before dispatching — it auto-retires stale workers and surfaces reuse candidates. A brand-new plan with no prior workers/registry skips this: a first-ever dispatch needs no sync. **Also refresh the worker copy of `tf.py`** on resume if the skill may have been updated since `init` — `.beads/tf.py` is a snapshot, and a stale copy is the usual cause of "documented command not found" (e.g. a renamed subcommand). Re-run `tf.py init` (idempotent) or `cp -f <skill>/tf.py .beads/tf.py` to resync the command surface with these docs.
 
 ### Find Work
 
@@ -224,7 +229,7 @@ git remote -v | grep -q push && git push || echo "No remote configured, skipping
 
 Also ensure all context files are saved. (`bd sync` is deprecated — do not use.)
 
-**If workers were dispatched**, run the project's build/test command (e.g., `make check`, `cargo test`, `npm test`) to verify combined changes compile and pass. If it fails, dispatch a fix-up worker before pushing.
+**If workers were dispatched**, run the project's **strictest gate — the command the pre-push hook / CI enforces, including lint** (see [SKILL-DISPATCH.md](SKILL-DISPATCH.md) § Execution Setup for discovery), not a weaker subset. A worker gate of `make check` (fmt+vet+test) that passes through every commit still gets rejected at `git push` if the pre-push hook runs `make ci` (= check + `golangci-lint`/`staticcheck`). Run the full gate here and at phase gates. If it fails, dispatch a fix-up worker before pushing.
 
 ### Acceptance Verification
 After all beads close and tests pass, verify the feature actually works — tests passing ≠ feature working. If the plan file lists verification steps or acceptance criteria, spot-check 2-3 key behaviors:

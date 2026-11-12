@@ -12,7 +12,7 @@ bd create "Title" -t <type> -p <priority> -d "Description" --parent <parent-id> 
 bd create "Title" -t bug -p 1 --deps "discovered-from:<id>" --json
 bd q "Title" -t task -p 2                  # Quick capture: outputs only the ID
 ```
-Use `--deps` to create with dependencies in one command. Use `--parent` for hierarchy.
+Use `--deps` to create with dependencies in one command. Use `--parent` for hierarchy. **Caution:** do NOT `--parent <in-flight-epic>` for discovered *out-of-scope* follow-ups — open children block `bd close <epic>`. File discovered work with `tf.py discover` (records a non-blocking `discovered-from:` dep) or as a sibling; `--parent` is for in-scope subtasks planned up front.
 
 ## Find Work
 ```bash
