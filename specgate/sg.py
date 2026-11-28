@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -228,36 +229,327 @@ def _read_text_safe(path: Path, max_bytes: int = 2_000_000) -> str | None:
         return None
 
 
-def _changed_files_since(root: Path, start_sha: str) -> list[str]:
-    """All tracked/untracked changed files since start_sha (committed + working tree)."""
-    files: set[str] = set()
-    if start_sha:
-        r1 = _run(f"git diff --name-only {start_sha} HEAD", cwd=root)
-        if r1.returncode == 0:
-            files.update(f.strip() for f in r1.stdout.splitlines() if f.strip())
-    r2 = _run("git diff --name-only", cwd=root)
-    if r2.returncode == 0:
-        files.update(f.strip() for f in r2.stdout.splitlines() if f.strip())
-    r3 = _run("git diff --cached --name-only", cwd=root)
-    if r3.returncode == 0:
-        files.update(f.strip() for f in r3.stdout.splitlines() if f.strip())
-    r4 = _run("git ls-files --others --exclude-standard", cwd=root)
-    if r4.returncode == 0:
-        files.update(f.strip() for f in r4.stdout.splitlines() if f.strip())
-    return sorted(
-        f for f in files
-        if not f.startswith(SPECGATE_DIR + "/") and not f.startswith(".beads/")
+def _norm_rel_path(path: str) -> str:
+    norm = path.replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _is_internal_meta_path(rel_path: str) -> bool:
+    norm = _norm_rel_path(rel_path).rstrip("/")
+    return (
+        norm == SPECGATE_DIR
+        or norm.startswith(SPECGATE_DIR + "/")
+        or norm == ".beads"
+        or norm.startswith(".beads/")
     )
+
+
+def _validate_ignore_dirty_pattern(pat: str) -> str | None:
+    raw = str(pat or "").strip()
+    if not raw:
+        return "ignore-dirty pattern must be non-empty."
+    norm = _norm_rel_path(raw)
+    if norm.startswith("/") or re.match(r"^[A-Za-z]:/", norm):
+        return f"ignore-dirty pattern must be repo-relative, got '{raw}'."
+    parts = [seg for seg in norm.split("/") if seg]
+    if not parts or any(seg == ".." for seg in parts):
+        return f"ignore-dirty pattern must stay within repo root, got '{raw}'."
+    stripped = norm.rstrip("/")
+    if not stripped or re.fullmatch(r"[*?./]+", stripped):
+        return (
+            f"ignore-dirty pattern '{raw}' is too broad (catch-all wildcards like '*' or '**' are rejected). "
+            "Specify exact unrelated paths or subtrees (e.g. 'other-pkg/**' or 'notes.md')."
+        )
+    return None
+
+
+def _matches_dirty_pattern(rel_path: str, patterns: list[str]) -> bool:
+    if not patterns:
+        return False
+    norm = _norm_rel_path(rel_path)
+    for raw in patterns:
+        p = _norm_rel_path(raw)
+        p_dir = p.rstrip("/")
+        if not p_dir:
+            continue
+        if norm == p_dir or norm.startswith(p_dir + "/"):
+            return True
+        if fnmatch.fnmatch(norm, p):
+            return True
+        if p.endswith("/**"):
+            prefix = p[:-3].rstrip("/")
+            if prefix and (norm == prefix or norm.startswith(prefix + "/")):
+                return True
+    return False
+
+
+def _git_status_entries(root: Path) -> dict[str, tuple[str, str]]:
+    """Return {rel_path: (XY_status, orig_path_or_empty)} for dirty non-meta files."""
+    r = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", "-z"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        return {}
+    tokens = r.stdout.split("\0")
+    entries: dict[str, tuple[str, str]] = {}
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        i += 1
+        if len(tok) < 4:
+            continue
+        xy = tok[:2]
+        path = _norm_rel_path(tok[3:])
+        orig = ""
+        if (xy[0] in ("R", "C") or xy[1] in ("R", "C")) and i < len(tokens):
+            orig = _norm_rel_path(tokens[i])
+            i += 1
+        if not path or _is_internal_meta_path(path):
+            continue
+        entries[path] = (xy, orig)
+    return entries
+
+
+def _file_worktree_fingerprint(root: Path, rel_path: str) -> str:
+    p = root / rel_path
+    if os.path.islink(p):
+        target = os.readlink(p)
+        return "symlink:" + hashlib.sha256(target.encode("utf-8", errors="surrogateescape")).hexdigest()
+    if not p.exists():
+        return "__missing__"
+    if p.is_dir():
+        if (p / ".git").exists():
+            h = hashlib.sha256()
+            r_head = subprocess.run(["git", "-C", str(p), "rev-parse", "HEAD"], capture_output=True)
+            r_stat = subprocess.run(["git", "-C", str(p), "status", "--porcelain"], capture_output=True)
+            h.update(r_head.stdout)
+            h.update(b"\0")
+            h.update(r_stat.stdout)
+            return "submodule:" + h.hexdigest()
+        return "__dir__"
+    h = hashlib.sha256()
+    try:
+        with p.open("rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return "__unreadable__"
+
+
+def _git_index_shas(root: Path, paths: list[str]) -> dict[str, str]:
+    if not paths:
+        return {}
+    r = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "ls-files", "-s", "-z", "--", *paths],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        return {}
+    by_path: dict[str, list[str]] = {}
+    for rec in r.stdout.split("\0"):
+        if not rec or "\t" not in rec:
+            continue
+        meta, path = rec.split("\t", 1)
+        parts = meta.split()
+        if len(parts) >= 3:
+            norm = _norm_rel_path(path)
+            by_path.setdefault(norm, []).append(f"{parts[0]}:{parts[1]}:{parts[2]}")
+    return {k: ",".join(v) for k, v in by_path.items()}
+
+
+def _git_dirty_snapshot(root: Path) -> dict[str, dict[str, str]]:
+    """Capture tamper-evident fingerprint of every dirty file in the working tree."""
+    entries = _git_status_entries(root)
+    if not entries:
+        return {}
+    tracked_paths = [p for p, (xy, _) in entries.items() if xy != "??"]
+    idx_shas = _git_index_shas(root, tracked_paths)
+    snap: dict[str, dict[str, str]] = {}
+    for path in sorted(entries.keys()):
+        xy, orig = entries[path]
+        item: dict[str, str] = {
+            "status": xy,
+            "worktree_sha256": _file_worktree_fingerprint(root, path),
+            "index_sha": idx_shas.get(path, ""),
+        }
+        if orig:
+            item["orig_path"] = orig
+        snap[path] = item
+    return snap
+
+
+def _git_dirty_files(root: Path) -> list[str]:
+    return sorted(_git_status_entries(root).keys())
+
+
+def _committed_changed_files(root: Path, start_sha: str, no_renames: bool = False) -> list[str]:
+    """Files changed in committed history between start_sha and HEAD."""
+    if not start_sha:
+        return []
+    cmd = ["git", "-c", "core.quotepath=false", "diff", "--name-only", "-z"]
+    if no_renames:
+        cmd.append("--no-renames")
+    cmd.extend([start_sha, "HEAD"])
+    r = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+    if r.returncode != 0:
+        return []
+    files = {
+        _norm_rel_path(p)
+        for p in r.stdout.split("\0")
+        if p.strip() and not _is_internal_meta_path(p)
+    }
+    return sorted(files)
+
+
+def _read_git_head_text(root: Path, rel_path: str, max_bytes: int = 2_000_000) -> str | None:
+    r = subprocess.run(
+        ["git", "show", f"HEAD:{rel_path}"],
+        cwd=root,
+        capture_output=True,
+    )
+    if r.returncode != 0 or len(r.stdout) > max_bytes or b"\x00" in r.stdout:
+        return None
+    return r.stdout.decode("utf-8", errors="replace")
+
+
+def _phase_protected_paths(root: Path, phase: dict[str, Any], start_sha: str) -> tuple[set[str], list[str]]:
+    """Paths that belong to the phase (committed diff or counterpart_files) and may NEVER be ignored if dirty."""
+    exact: set[str] = set(_committed_changed_files(root, start_sha, no_renames=True))
+    prefixes: list[str] = []
+    for req in phase.get("requirements", []):
+        for cp in req.get("counterpart_files", []):
+            raw = str(cp or "").strip()
+            if not raw:
+                continue
+            norm = _norm_rel_path(raw)
+            if raw.endswith("/") or (root / norm).is_dir():
+                p = norm.rstrip("/")
+                if p:
+                    prefixes.append(p)
+            else:
+                exact.add(norm)
+    return exact, sorted(set(prefixes))
+
+
+def _is_protected_path(rel_path: str, exact: set[str], prefixes: list[str]) -> bool:
+    norm = _norm_rel_path(rel_path)
+    if norm in exact:
+        return True
+    return any(norm == p or norm.startswith(p + "/") for p in prefixes)
+
+
+def _classify_dirty_files(
+    root: Path,
+    state: dict[str, Any],
+    manifest: dict[str, Any],
+    phase: dict[str, Any] | None = None,
+    pstate: dict[str, Any] | None = None,
+    extra_ignore: list[str] | None = None,
+) -> dict[str, Any]:
+    """Classify working-tree dirty files into blocking vs safely ignored unrelated shared-worktree dirt."""
+    for pat in extra_ignore or []:
+        err = _validate_ignore_dirty_pattern(pat)
+        if err:
+            _fail(err, exit_code=2)
+
+    explicit_patterns: list[str] = []
+    for src in (
+        manifest.get("ignore_dirty_globs", []),
+        state.get("ignored_dirty_globs", []),
+        extra_ignore or [],
+    ):
+        for pat in src:
+            if isinstance(pat, str) and pat.strip():
+                explicit_patterns.append(pat.strip())
+
+    snapshot = _git_dirty_snapshot(root)
+    if pstate is not None and "baseline_dirty" in pstate:
+        baseline = pstate.get("baseline_dirty") or {}
+    else:
+        baseline = state.get("baseline_dirty") or {}
+
+    exact_prot: set[str] = set()
+    prefix_prot: list[str] = []
+    if phase is not None:
+        start_sha = (pstate or {}).get("start_sha") or state.get("base_sha", "")
+        exact_prot, prefix_prot = _phase_protected_paths(root, phase, start_sha)
+
+    blocking: list[str] = []
+    ignored: list[str] = []
+    baseline_ignored: list[str] = []
+    explicit_ignored: list[str] = []
+    protected: list[str] = []
+    modified_since_baseline: list[str] = []
+
+    for path, info in snapshot.items():
+        orig = info.get("orig_path", "")
+        is_prot = _is_protected_path(path, exact_prot, prefix_prot) or (
+            bool(orig) and _is_protected_path(orig, exact_prot, prefix_prot)
+        )
+        if is_prot:
+            blocking.append(path)
+            protected.append(path)
+        elif _matches_dirty_pattern(path, explicit_patterns):
+            ignored.append(path)
+            explicit_ignored.append(path)
+        elif path in baseline:
+            if baseline[path] == info:
+                ignored.append(path)
+                baseline_ignored.append(path)
+            else:
+                blocking.append(path)
+                modified_since_baseline.append(path)
+        else:
+            blocking.append(path)
+
+    return {
+        "all": sorted(snapshot.keys()),
+        "snapshot": snapshot,
+        "blocking": sorted(blocking),
+        "ignored": sorted(ignored),
+        "baseline_ignored": sorted(baseline_ignored),
+        "explicit_ignored": sorted(explicit_ignored),
+        "protected": sorted(protected),
+        "modified_since_baseline": sorted(modified_since_baseline),
+    }
+
+
+def _changed_files_since(
+    root: Path,
+    start_sha: str,
+    ignore_working_tree: set[str] | None = None,
+) -> list[str]:
+    """All tracked/untracked changed files since start_sha (committed + non-ignored working tree)."""
+    files: set[str] = set(_committed_changed_files(root, start_sha))
+    ign = ignore_working_tree or set()
+    for path in _git_status_entries(root):
+        if path not in ign:
+            files.add(path)
+    return sorted(f for f in files if not _is_internal_meta_path(f))
 
 
 def _added_diff_lines(root: Path, start_sha: str, rel_paths: list[str] | None = None) -> list[tuple[str, int, str]]:
     """Return list of (file, line_no, text) for lines added since start_sha."""
     if not start_sha:
         return []
-    pathspec = ""
-    if rel_paths:
-        pathspec = " -- " + " ".join(shlex.quote(p) for p in rel_paths)
-    r = _run(f"git diff -U0 {start_sha}{pathspec}", cwd=root)
+    if rel_paths is not None and len(rel_paths) == 0:
+        return []
+    cmd = ["git", "-c", "core.quotepath=false", "diff", "-U0", start_sha]
+    if rel_paths is not None:
+        cmd.append("--")
+        cmd.extend(rel_paths)
+    r = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
     if r.returncode != 0:
         return []
     hits: list[tuple[str, int, str]] = []
@@ -273,23 +565,6 @@ def _added_diff_lines(root: Path, start_sha: str, rel_paths: list[str] | None = 
             hits.append((cur_file, cur_line, line[1:]))
             cur_line += 1
     return hits
-
-
-def _git_dirty_files(root: Path) -> list[str]:
-    r = _run("git status --porcelain", cwd=root)
-    if r.returncode != 0:
-        return []
-    dirty: list[str] = []
-    for line in r.stdout.splitlines():
-        if not line.strip():
-            continue
-        path = line[3:].strip()
-        if " -> " in path:
-            path = path.split(" -> ", 1)[1].strip()
-        if path.startswith(SPECGATE_DIR + "/") or path.startswith(".beads/"):
-            continue
-        dirty.append(path)
-    return sorted(dirty)
 
 
 # ── Markdown Plan -> Contract Manifest Compiler ─────────────────
@@ -451,6 +726,16 @@ def validate_manifest_data(data: dict[str, Any]) -> tuple[list[str], list[str]]:
     if not isinstance(phases, list) or len(phases) == 0:
         errors.append("Manifest must define a non-empty 'phases' array.")
         return errors, warnings
+
+    ignore_dirty = data.get("ignore_dirty_globs")
+    if ignore_dirty is not None:
+        if not isinstance(ignore_dirty, list) or not all(isinstance(x, str) for x in ignore_dirty):
+            errors.append("'ignore_dirty_globs' must be an array of path/glob strings.")
+        else:
+            for pat in ignore_dirty:
+                err = _validate_ignore_dirty_pattern(pat)
+                if err:
+                    errors.append(f"ignore_dirty_globs: {err}")
 
     seen_phases: set[str] = set()
     seen_reqs: set[str] = set()
@@ -748,13 +1033,24 @@ def cmd_init(args: argparse.Namespace) -> None:
             if dst_styles.exists():
                 shutil.rmtree(dst_styles)
             shutil.copytree(src_styles, dst_styles)
+    init_ignore_dirty: list[str] = []
+    for pat in getattr(args, "ignore_dirty", None) or []:
+        err = _validate_ignore_dirty_pattern(pat)
+        if err:
+            _fail(err, exit_code=2)
+        norm_p = _norm_rel_path(pat)
+        if norm_p not in init_ignore_dirty:
+            init_ignore_dirty.append(norm_p)
+
     base_sha = _head_sha(root)
+    baseline_dirty = _git_dirty_snapshot(root)
     phase_states = {
         ph["id"]: {
             "status": "pending",
             "execution_mode": ph.get("execution_mode", "direct"),
             "start_sha": "",
             "checked_sha": "",
+            "checked_clean": False,
             "reviewed_sha": "",
             "end_sha": "",
             "mechanical_pass": False,
@@ -772,6 +1068,8 @@ def cmd_init(args: argparse.Namespace) -> None:
         "spec": spec_rel,
         "invariants": invariants_rel,
         "base_sha": base_sha,
+        "baseline_dirty": baseline_dirty,
+        "ignored_dirty_globs": init_ignore_dirty,
         "created_at": _now(),
         "thresholds": {
             "max_medium": args.max_medium,
@@ -788,6 +1086,8 @@ def cmd_init(args: argparse.Namespace) -> None:
         "plan_name": args.plan_name,
         "state_path": str(state_path),
         "base_sha": base_sha,
+        "baseline_dirty_files": sorted(baseline_dirty.keys()),
+        "ignored_dirty_globs": init_ignore_dirty,
         "phases": list(phase_states.keys()),
         "thresholds": state["thresholds"],
         "warnings": warnings,
@@ -816,6 +1116,7 @@ def cmd_start_phase(args: argparse.Namespace) -> None:
     pstate["status"] = "active"
     if not pstate["start_sha"]:
         pstate["start_sha"] = head
+        pstate["baseline_dirty"] = _git_dirty_snapshot(root)
     pstate["started_at"] = _now()
     _save_state(state, state_path)
 
@@ -824,6 +1125,7 @@ def cmd_start_phase(args: argparse.Namespace) -> None:
         "phase": args.phase_id,
         "execution_mode": phase.get("execution_mode", "direct"),
         "start_sha": pstate["start_sha"],
+        "baseline_dirty_files": sorted((pstate.get("baseline_dirty") or {}).keys()),
         "max_files": phase.get("max_files", 15),
         "requirements": [r["id"] for r in phase["requirements"]],
     })
@@ -839,18 +1141,41 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
     if pstate["status"] == "pending":
         _fail(f"Phase '{args.phase_id}' has not been started. Run `sg.py start-phase {args.phase_id}` first.", exit_code=1)
 
+    dirty_info = _classify_dirty_files(
+        root,
+        state,
+        manifest,
+        phase=phase,
+        pstate=pstate,
+        extra_ignore=getattr(args, "ignore_dirty", None),
+    )
+    ignored_dirty_set = set(dirty_info["ignored"])
+    ignored_untracked = {
+        p for p in ignored_dirty_set
+        if dirty_info["snapshot"].get(p, {}).get("status") == "??"
+    }
+    ignored_tracked = ignored_dirty_set - ignored_untracked
+
     test_globs = manifest.get("test_globs", DEFAULT_TEST_GLOBS)
     ignore_dirs = set(DEFAULT_IGNORE_DIRS) | set(manifest.get("ignore_dirs", []))
-    all_files = _iter_repo_files(root, ignore_dirs=ignore_dirs)
+    raw_files = _iter_repo_files(root, ignore_dirs=ignore_dirs)
+    file_set = {f for f in raw_files if f not in ignored_untracked}
+    for rel in ignored_tracked:
+        parts = rel.split("/")
+        if not any(seg in ignore_dirs for seg in parts[:-1]):
+            file_set.add(rel)
+    all_files = sorted(file_set)
     prod_files = [f for f in all_files if not _is_test_file(f, test_globs)]
 
     text_cache: dict[str, str | None] = {}
 
     def get_text(rel: str) -> str | None:
         if rel not in text_cache:
-            text_cache[rel] = _read_text_safe(root / rel)
+            if rel in ignored_tracked:
+                text_cache[rel] = _read_git_head_text(root, rel)
+            else:
+                text_cache[rel] = _read_text_safe(root / rel)
         return text_cache[rel]
-
     failures: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     checks: dict[str, Any] = {}
@@ -892,10 +1217,9 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
 
     # 3, 4, 5, 6. Per-requirement deterministic code invariants
     start_sha = pstate.get("start_sha") or state.get("base_sha", "")
-    changed_files = _changed_files_since(root, start_sha)
+    changed_files = _changed_files_since(root, start_sha, ignore_working_tree=ignored_dirty_set)
     changed_prod_files = [f for f in changed_files if not _is_test_file(f, test_globs)]
     changed_test_files = [f for f in changed_files if _is_test_file(f, test_globs)]
-
     req_results: list[dict[str, Any]] = []
     for req in phase["requirements"]:
         rid = req["id"]
@@ -1071,6 +1395,7 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
     head = _head_sha(root)
     pstate["mechanical_pass"] = passed
     pstate["checked_sha"] = head if passed else ""
+    pstate["checked_clean"] = passed and len(dirty_info["blocking"]) == 0
     pstate["last_checked_at"] = _now()
     pstate["last_warnings"] = warnings
     if pstate.get("reviewed_sha") and pstate["reviewed_sha"] != head:
@@ -1084,6 +1409,8 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
             "head_sha": head,
             "changed_non_test_files": len(changed_prod_files),
             "changed_test_files": len(changed_test_files),
+            "blocking_dirty_files": dirty_info["blocking"],
+            "ignored_dirty_files": dirty_info["ignored"],
             "failure_count": len(failures),
             "failures": failures,
             "warnings": warnings,
@@ -1101,21 +1428,48 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
     pstate = state["phases"][args.phase_id]
 
     head = _head_sha(root)
-    dirty = _git_dirty_files(root)
-    if dirty:
+    dirty_info = _classify_dirty_files(
+        root,
+        state,
+        manifest,
+        phase=phase,
+        pstate=pstate,
+        extra_ignore=getattr(args, "ignore_dirty", None),
+    )
+    if dirty_info["blocking"]:
+        if dirty_info["protected"]:
+            hint = (
+                "One or more dirty files overlap this phase's committed diff or counterpart_files "
+                "and CANNOT be ignored. Commit or revert them, then re-run `sg.py check-phase`."
+            )
+        else:
+            hint = (
+                "Commit/stash your phase changes; or if these files are unrelated edits in a shared worktree, "
+                "explicitly register them with `sg.py ignore-dirty <path-or-glob>...` or pass `--ignore-dirty <path-or-glob>`."
+            )
         _fail(
             "Commit or stash changes before generating a review packet so the reviewer inspects an immutable SHA.",
             exit_code=1,
-            dirty_files=dirty[:10],
+            dirty_files=dirty_info["blocking"][:20],
+            protected_dirty_files=dirty_info["protected"][:10],
+            modified_since_baseline=dirty_info["modified_since_baseline"][:10],
+            ignored_dirty_files=dirty_info["ignored"][:10],
+            hint=hint,
         )
     if not pstate.get("mechanical_pass") or pstate.get("checked_sha") != head:
         _fail(
             f"Mechanical gate has not passed at current HEAD ({head[:10]}). Run `sg.py check-phase {args.phase_id}` first.",
             exit_code=1,
         )
+    if not pstate.get("checked_clean", True):
+        _fail(
+            f"Mechanical gate passed while unignored dirty files were present at HEAD ({head[:10]}). "
+            f"Re-run `sg.py check-phase {args.phase_id}` against the committed/ignored state first.",
+            exit_code=1,
+        )
 
     start_sha = pstate.get("start_sha") or state.get("base_sha", "")
-    changed = _changed_files_since(root, start_sha)
+    changed = _committed_changed_files(root, start_sha)
     thresholds = state["thresholds"]
     phase_warnings = pstate.get("last_warnings") or []
 
@@ -1144,6 +1498,22 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
         wlines = [f"- {w.get('message') or w}" for w in phase_warnings]
         warn_block = "\n## Elevated Scrutiny Warnings\n" + "\n".join(wlines) + "\n"
 
+    shared_wt_block = ""
+    if dirty_info["ignored"]:
+        shown = dirty_info["ignored"][:25]
+        extra_cnt = len(dirty_info["ignored"]) - len(shown)
+        wt_lines = [f"- `{f}`" for f in shown]
+        if extra_cnt > 0:
+            wt_lines.append(f"- ... and {extra_cnt} more unrelated dirty file(s)")
+        shared_wt_block = (
+            "\n## Shared Worktree Context (Excluded Unrelated Dirty Files)\n"
+            "The following pre-existing or explicitly ignored dirty files exist in this shared worktree "
+            "and are NOT part of this phase's committed diff (`git diff "
+            f"{start_sha}..{head}`). Do NOT audit them; verify the phase strictly from committed `HEAD` + "
+            "`counterpart_files`, and file a finding if the phase diff depends on any uncommitted file or symbol below:\n"
+            + "\n".join(wt_lines)
+            + "\n"
+        )
     prompt = f"""# Targeted Fresh-Context Adversarial Review — Phase `{args.phase_id}`
 
 You are an **independent, read-only adversarial code reviewer** with ZERO prior implementation context. Assume the phase implementation has spec gaps, seam bugs, or missing negative tests until proven otherwise by code and tests.
@@ -1167,7 +1537,7 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
    - Write each `recommendation` as short active-voice imperatives naming exact symbols and any counterpart file that must stay aligned; add a `Do not ...` guardrail if a naive fix risks a regression.
    - Include `sibling_pattern` and `scope_paths` on every non-unique finding so `sg.py accept-review` sweeps all sibling sites in the module.
 6. **Objective pass gate (no float score gating):** Phase passes ONLY if `critical == 0`, `high == 0`, `medium <= {thresholds['max_medium']}`, `untraced == 0`, and `100%` of phase requirements are `PASS` in `traceability`. Optional `score` is telemetry only.
-{warn_block}
+{warn_block}{shared_wt_block}
 ## Phase Requirements to Trace (EVERY ID must appear in `traceability`)
 {chr(10).join(req_lines)}
 
@@ -1214,6 +1584,7 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
         "reviewed_sha": head,
         "start_sha": start_sha,
         "changed_files": len(changed),
+        "ignored_dirty_files": dirty_info["ignored"],
         "warnings": phase_warnings,
         "packet_file": os.path.relpath(packet_path, root),
         "expected_review_json": os.path.relpath(review_out_path, root),
@@ -1399,30 +1770,136 @@ def cmd_sibling_sweep(args: argparse.Namespace) -> None:
     _out({"ok": True, "sweeps": results})
 
 
+def cmd_ignore_dirty(args: argparse.Namespace) -> None:
+    root = _repo_root()
+    state, state_path = _load_state(root)
+    manifest = _load_manifest(root / state["manifest"])
+
+    globs: list[str] = list(state.get("ignored_dirty_globs") or [])
+    changed_state = False
+
+    if args.clear:
+        globs = []
+        changed_state = True
+    elif args.remove:
+        if not args.patterns:
+            _fail("Provide one or more patterns to remove with `--remove`.", exit_code=2)
+        to_remove = {_norm_rel_path(p) for p in args.patterns}
+        globs = [g for g in globs if _norm_rel_path(g) not in to_remove]
+        changed_state = True
+    elif args.patterns and not args.list_only:
+        # Find any active phase to block registering protected phase files
+        active_prot: list[tuple[str, set[str], list[str]]] = []
+        for ph in manifest.get("phases", []):
+            ps = state["phases"].get(ph["id"], {})
+            if ps.get("status") == "active":
+                start_sha = ps.get("start_sha") or state.get("base_sha", "")
+                ex, pref = _phase_protected_paths(root, ph, start_sha)
+                active_prot.append((ph["id"], ex, pref))
+
+        new_patterns: list[str] = []
+        for pat in args.patterns:
+            err = _validate_ignore_dirty_pattern(pat)
+            if err:
+                _fail(err, exit_code=2)
+            norm_p = _norm_rel_path(pat)
+            for pid, ex, pref in active_prot:
+                matched_prot = sorted(
+                    p for p in ex
+                    if _matches_dirty_pattern(p, [norm_p])
+                )
+                matched_pref = sorted(
+                    p for p in pref
+                    if _matches_dirty_pattern(p, [norm_p]) or _matches_dirty_pattern(norm_p, [p])
+                )
+                if matched_prot or matched_pref:
+                    _fail(
+                        f"Refusing to ignore '{pat}': overlaps protected file(s) of active phase '{pid}'.",
+                        exit_code=1,
+                        phase=pid,
+                        protected_dirty_files=sorted(set(matched_prot + matched_pref)),
+                    )
+            new_patterns.append(norm_p)
+
+        for np in new_patterns:
+            if np not in globs:
+                globs.append(np)
+        changed_state = True
+
+    if changed_state:
+        state["ignored_dirty_globs"] = globs
+        _save_state(state, state_path)
+
+    active_phase = None
+    active_pstate = None
+    for ph in manifest.get("phases", []):
+        ps = state["phases"].get(ph["id"], {})
+        if ps.get("status") == "active":
+            active_phase = ph
+            active_pstate = ps
+            break
+    dirty_info = _classify_dirty_files(root, state, manifest, phase=active_phase, pstate=active_pstate)
+    _out({
+        "ok": True,
+        "ignored_dirty_globs": globs,
+        "blocking_dirty_files": dirty_info["blocking"],
+        "ignored_dirty_files": dirty_info["ignored"],
+        "protected_dirty_files": dirty_info["protected"],
+        "modified_since_baseline": dirty_info["modified_since_baseline"],
+    })
+
+
 def cmd_close_phase(args: argparse.Namespace) -> None:
     root = _repo_root()
     state, state_path = _load_state(root)
     manifest = _load_manifest(root / state["manifest"])
-    idx, _ = _get_phase(manifest, args.phase_id)
+    idx, phase = _get_phase(manifest, args.phase_id)
     pstate = state["phases"][args.phase_id]
 
     head = _head_sha(root)
-    dirty = _git_dirty_files(root)
+    dirty_info = _classify_dirty_files(
+        root,
+        state,
+        manifest,
+        phase=phase,
+        pstate=pstate,
+        extra_ignore=getattr(args, "ignore_dirty", None),
+    )
     errors: list[str] = []
-    if dirty:
-        errors.append(f"Uncommitted changes in working tree: {dirty[:5]}")
+    if dirty_info["blocking"]:
+        if dirty_info["protected"]:
+            errors.append(
+                f"Protected phase file(s) have uncommitted changes (cannot be ignored): {dirty_info['protected'][:5]}"
+            )
+        else:
+            errors.append(
+                f"Uncommitted changes in working tree: {dirty_info['blocking'][:5]} "
+                "(commit/stash own changes, or acknowledge unrelated shared-worktree files with `sg.py ignore-dirty <path>`)"
+            )
     if not pstate.get("mechanical_pass") or pstate.get("checked_sha") != head:
         errors.append(f"Mechanical gate not passed at current HEAD ({head[:10]}).")
+    elif not pstate.get("checked_clean", True):
+        errors.append(
+            f"Mechanical gate passed while unignored dirty files were present at HEAD ({head[:10]}). Re-run `sg.py check-phase {args.phase_id}`."
+        )
     if not args.skip_review:
         if not pstate.get("review_pass") or pstate.get("reviewed_sha") != head:
             errors.append(f"Adversarial review not accepted at current HEAD ({head[:10]}).")
 
     if errors:
-        _out({"ok": False, "phase": args.phase_id, "errors": errors}, exit_code=1)
+        payload: dict[str, Any] = {"ok": False, "phase": args.phase_id, "errors": errors}
+        if dirty_info["blocking"]:
+            payload["dirty_files"] = dirty_info["blocking"][:20]
+            payload["protected_dirty_files"] = dirty_info["protected"][:10]
+            payload["modified_since_baseline"] = dirty_info["modified_since_baseline"][:10]
+            payload["ignored_dirty_files"] = dirty_info["ignored"][:10]
+        _out(payload, exit_code=1)
 
     pstate["status"] = "closed"
     pstate["end_sha"] = head
     pstate["closed_at"] = _now()
+    if dirty_info["ignored"]:
+        pstate["closed_with_ignored_dirty"] = dirty_info["ignored"]
     _save_state(state, state_path)
 
     next_phase = manifest["phases"][idx + 1]["id"] if idx + 1 < len(manifest["phases"]) else None
@@ -1431,6 +1908,7 @@ def cmd_close_phase(args: argparse.Namespace) -> None:
         "phase": args.phase_id,
         "end_sha": head,
         "score": pstate.get("last_score"),
+        "ignored_dirty_files": dirty_info["ignored"],
         "next_phase": next_phase,
         "all_phases_closed": next_phase is None,
     })
@@ -1439,8 +1917,18 @@ def cmd_close_phase(args: argparse.Namespace) -> None:
 def cmd_status(args: argparse.Namespace) -> None:
     root = _repo_root()
     state, _ = _load_state(root)
+    manifest = _load_manifest(root / state["manifest"])
     head = _head_sha(root)
-    dirty = _git_dirty_files(root)
+
+    active_phase = None
+    active_pstate = None
+    for ph in manifest.get("phases", []):
+        ps = state["phases"].get(ph["id"], {})
+        if ps.get("status") == "active":
+            active_phase = ph
+            active_pstate = ps
+            break
+    dirty_info = _classify_dirty_files(root, state, manifest, phase=active_phase, pstate=active_pstate)
 
     summary = []
     next_action = "All phases closed — ready for handoff."
@@ -1461,7 +1949,7 @@ def cmd_status(args: argparse.Namespace) -> None:
             if ps["status"] == "pending":
                 next_action = f"Run `sg.py start-phase {pid}`"
             elif ps["status"] == "active":
-                if not ps["mechanical_pass"] or stale_mech:
+                if not ps["mechanical_pass"] or stale_mech or not ps.get("checked_clean", True):
                     next_action = f"Implement & run `sg.py check-phase {pid}`"
                 elif not ps["review_pass"] or stale_rev:
                     next_action = f"Run `sg.py review-packet {pid}`, run targeted `reviewer` skill, then `sg.py accept-review {pid} ...`"
@@ -1472,7 +1960,8 @@ def cmd_status(args: argparse.Namespace) -> None:
         "ok": True,
         "plan_name": state["plan_name"],
         "head_sha": head,
-        "dirty_files": len(dirty),
+        "dirty_files": len(dirty_info["blocking"]),
+        "ignored_dirty_files": len(dirty_info["ignored"]),
         "thresholds": state["thresholds"],
         "phases": summary,
         "next_action": next_action,
@@ -1505,6 +1994,13 @@ def main() -> None:
     s.add_argument("--invariants", default="")
     s.add_argument("--max-medium", type=int, default=2, dest="max_medium")
     s.add_argument("--max-fix-cycles", type=int, default=2, dest="max_fix_cycles")
+    s.add_argument(
+        "--ignore-dirty",
+        action="append",
+        default=[],
+        dest="ignore_dirty",
+        help="Repo-relative path or glob for unrelated shared-worktree dirty files (repeatable)",
+    )
 
     s = sub.add_parser("start-phase", help="Start the next sequential phase")
     s.add_argument("phase_id")
@@ -1513,10 +2009,24 @@ def main() -> None:
     s.add_argument("phase_id")
     s.add_argument("--allow-markers", action="store_true", dest="allow_markers")
     s.add_argument("--skip-live", action="store_true", dest="skip_live")
+    s.add_argument(
+        "--ignore-dirty",
+        action="append",
+        default=[],
+        dest="ignore_dirty",
+        help="One-shot repo-relative path or glob for unrelated shared-worktree dirty files (repeatable)",
+    )
 
     s = sub.add_parser("review-packet", help="Generate a targeted fresh-context reviewer prompt composing with the reviewer skill")
     s.add_argument("phase_id")
     s.add_argument("--write-file", default="", dest="write_file")
+    s.add_argument(
+        "--ignore-dirty",
+        action="append",
+        default=[],
+        dest="ignore_dirty",
+        help="One-shot repo-relative path or glob for unrelated shared-worktree dirty files (repeatable)",
+    )
 
     s = sub.add_parser("accept-review", help="Validate reviewer JSON against objective counts & emit sibling sweeps on failure")
     s.add_argument("phase_id")
@@ -1529,6 +2039,22 @@ def main() -> None:
     s = sub.add_parser("close-phase", help="Close phase after mechanical + review gates pass at current HEAD")
     s.add_argument("phase_id")
     s.add_argument("--skip-review", action="store_true", dest="skip_review")
+    s.add_argument(
+        "--ignore-dirty",
+        action="append",
+        default=[],
+        dest="ignore_dirty",
+        help="One-shot repo-relative path or glob for unrelated shared-worktree dirty files (repeatable)",
+    )
+
+    s = sub.add_parser(
+        "ignore-dirty",
+        help="Manage persisted paths/globs for unrelated dirty files in a shared worktree (never overrides phase files)",
+    )
+    s.add_argument("patterns", nargs="*", help="Repo-relative paths or globs to add (or remove with --remove)")
+    s.add_argument("--remove", action="store_true", help="Remove specified patterns instead of adding")
+    s.add_argument("--clear", action="store_true", help="Clear all persisted ignore-dirty patterns")
+    s.add_argument("--list", action="store_true", dest="list_only", help="List persisted patterns and current dirty classification")
 
     sub.add_parser("status", help="Show plan progress, SHA staleness, and next required action")
 
@@ -1544,6 +2070,7 @@ def main() -> None:
         "accept-review": cmd_accept_review,
         "sibling-sweep": cmd_sibling_sweep,
         "close-phase": cmd_close_phase,
+        "ignore-dirty": cmd_ignore_dirty,
         "status": cmd_status,
     }
     dispatch[args.cmd](args)

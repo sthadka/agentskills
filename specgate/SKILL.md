@@ -123,7 +123,21 @@ python3 .specgate/sg.py accept-review <phase-id> .specgate/<plan>/review-<phase-
 python3 .specgate/sg.py close-phase <phase-id>
 python3 .specgate/sg.py status
 ```
-`close-phase` enforces `checked_sha == reviewed_sha == HEAD` and a clean git tree, marks the phase `closed`, and unlocks `next_phase`.
+`close-phase` enforces `checked_sha == reviewed_sha == HEAD` and no uncommitted changes to phase or unacknowledged files, marks the phase `closed`, and unlocks `next_phase`.
+
+### Shared Worktree Resilience (Unrelated Dirty Files)
+When operating in a shared worktree containing unrelated uncommitted work from the user or another agent:
+- **Pre-existing dirty files (automatic):** `start-phase` snapshots a tamper-evident fingerprint (status + worktree SHA-256 + index SHA) of all pre-existing dirty files. As long as those files remain unchanged and do not overlap the phase's committed diff or `counterpart_files`, `check-phase`, `review-packet`, and `close-phase` ignore them automatically (and exclude them from `blast_radius`, `dead_code_markers`, and `must_define`/`must_consume_in_non_test` scans).
+- **Mid-phase unrelated dirty files (explicit):** If another agent or the user edits unrelated files after `start-phase`, register those specific paths or subtrees without altering them:
+  ```bash
+  python3 .specgate/sg.py ignore-dirty other-pkg/** notes.md
+  # Or one-shot per command: --ignore-dirty other-pkg/**
+  ```
+- **Non-bypassable SpecGate discipline:**
+  - Catch-all wildcards (`*`, `**`, `**/*`, `.`) are rejected.
+  - Files in `git diff <start_sha>..HEAD` or declared `counterpart_files` are **protected** and can NEVER be ignored if dirty.
+  - Ignored untracked files cannot satisfy `must_define`/`must_consume_in_non_test`, and tracked ignored files are checked against `HEAD` rather than uncommitted working-tree bytes.
+  - `review-packet` lists excluded unrelated dirty files under `Shared Worktree Context` so the fresh reviewer verifies the phase strictly against committed `HEAD`.
 
 ---
 

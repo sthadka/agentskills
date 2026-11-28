@@ -13,6 +13,7 @@ SpecGate does **not** duplicate tech-stack review checklists. Instead, every pha
    - Inspect `git diff <start_sha>..HEAD` completely, reading changed files bottom-up (models → logic → handlers/UI → tests).
    - Read every `counterpart_files` entry listed in the review packet (the other half of any parser/serializer, token/consumer, event/listener, or overlay contract).
    - Do **not** spend tokens auditing untouched legacy modules outside the phase diff unless they directly interact with a changed contract.
+   - If the review packet includes a `Shared Worktree Context` section listing excluded unrelated dirty files, do NOT audit those files; verify the phase strictly from `git diff <start_sha>..HEAD` + `counterpart_files`, and file a finding if the phase diff depends on any uncommitted file or symbol listed there.
 4. **Verify real test assertions (no isolated-helper or SSR-only blindspots):**
    - For every `counterparts` and `negative_boundaries` item in the review packet, read the test code.
    - If a test mocks away one side of a declared counterpart seam, file a finding.

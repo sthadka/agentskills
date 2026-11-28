@@ -472,3 +472,304 @@ class TestValePlanLint:
         assert sg(repo, ["init", "demo", "--manifest", ".specgate/contracts.json"])[0] == 0
         assert (repo / ".specgate" / "vale.ini").exists()
         assert (repo / ".specgate" / "styles" / "STELite" / "WeaselWords.yml").exists()
+
+
+class TestSharedWorktreeResilience:
+    def test_preexisting_dirty_files_auto_ignored_without_tainting_gates_or_packet(self, repo: Path):
+        """Pre-existing tracked & untracked dirty files at start-phase do not block or taint gates."""
+        # Create tracked unrelated file before phase begins
+        (repo / "other").mkdir()
+        (repo / "other" / "unrelated.ts").write_text("export const clean = 1;\n")
+        _git(repo, "add", "other/unrelated.ts")
+        _git(repo, "commit", "-q", "-m", "add unrelated file")
+
+        # Dirty both tracked and untracked unrelated files BEFORE init/start-phase
+        # Include a TODO marker and a forbidden pattern to prove they do not falsely fail check-phase!
+        (repo / "other" / "unrelated.ts").write_text(
+            "export const clean = 2;\n// TODO: user wip\nconst bad = 'BANNED_API';\n"
+        )
+        (repo / "scratch").mkdir()
+        (repo / "scratch" / "notes.ts").write_text("// FIXME: scratch\nexport const FakeSym = 1;\n")
+
+        _write_manifest(repo, {
+            "phases": [
+                {
+                    "id": "phase-1",
+                    "max_files": 1,
+                    "strict_gate_cmd": "true",
+                    "requirements": [{
+                        "id": "REQ-1",
+                        "summary": "Implement widget cleanly in committed HEAD",
+                        "must_define": ["export function widget"],
+                        "must_not_exist": [{"pattern": "BANNED_API"}],
+                        "counterpart_files": ["src/widget.ts"],
+                    }],
+                },
+                {
+                    "id": "phase-2",
+                    "strict_gate_cmd": "true",
+                    "requirements": [{"id": "REQ-2", "summary": "Next phase"}],
+                },
+            ]
+        })
+
+        code, init_out = sg(repo, ["init", "shared-wt", "--manifest", ".specgate/contracts.json"])
+        assert code == 0
+        assert sorted(init_out["baseline_dirty_files"]) == ["other/unrelated.ts", "scratch/notes.ts"]
+
+        code, start_out = sg(repo, ["start-phase", "phase-1"])
+        assert code == 0
+        assert sorted(start_out["baseline_dirty_files"]) == ["other/unrelated.ts", "scratch/notes.ts"]
+
+        # Implement and selectively commit ONLY phase-1's file
+        (repo / "src").mkdir()
+        (repo / "src" / "widget.ts").write_text("export function widget() { return 42; }\n")
+        _git(repo, "add", "src/widget.ts")
+        _git(repo, "commit", "-q", "-m", "add widget")
+
+        # check-phase passes: unrelated dirty TODO/BANNED_API/blast-radius do not taint phase-1
+        code, chk = sg(repo, ["check-phase", "phase-1"])
+        assert code == 0
+        assert chk["changed_non_test_files"] == 1
+        assert chk["warnings"] == []
+        assert chk["blocking_dirty_files"] == []
+        assert chk["ignored_dirty_files"] == ["other/unrelated.ts", "scratch/notes.ts"]
+
+        # status reports 0 blocking dirty files and 2 ignored dirty files
+        code, st = sg(repo, ["status"])
+        assert code == 0
+        assert st["dirty_files"] == 0
+        assert st["ignored_dirty_files"] == 2
+
+        # review-packet succeeds, lists ONLY committed phase file in Changed files, and notes Shared Worktree Context
+        code, pkt = sg(repo, ["review-packet", "phase-1"])
+        assert code == 0
+        assert pkt["changed_files"] == 1
+        assert pkt["ignored_dirty_files"] == ["other/unrelated.ts", "scratch/notes.ts"]
+        packet_text = (repo / pkt["packet_file"]).read_text()
+        assert "Shared Worktree Context" in packet_text
+        assert "`other/unrelated.ts`" in packet_text
+        assert "`scratch/notes.ts`" in packet_text
+        # Changed files section lists src/widget.ts, not unrelated files
+        changed_section = packet_text.split("Changed files (1):", 1)[1].split("Spec doc:", 1)[0]
+        assert "`src/widget.ts`" in changed_section
+        assert "unrelated.ts" not in changed_section
+
+        # accept-review + close-phase succeed while unrelated dirty files stay untouched
+        review_path = repo / pkt["expected_review_json"]
+        review_path.write_text(json.dumps({
+            "phase_id": "phase-1",
+            "reviewed_sha": pkt["reviewed_sha"],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "src/widget.ts:1"}],
+            "findings": [],
+            "summary": "Clean.",
+        }))
+        assert sg(repo, ["accept-review", "phase-1", str(review_path)])[0] == 0
+        code, closed = sg(repo, ["close-phase", "phase-1"])
+        assert code == 0
+        assert closed["next_phase"] == "phase-2"
+        assert closed["ignored_dirty_files"] == ["other/unrelated.ts", "scratch/notes.ts"]
+
+        # Unrelated dirty files were never altered
+        assert "user wip" in (repo / "other" / "unrelated.ts").read_text()
+        assert "FakeSym" in (repo / "scratch" / "notes.ts").read_text()
+
+    def test_baseline_dirty_modified_further_blocks_until_acknowledged(self, repo: Path):
+        """If a pre-existing dirty file changes after start-phase, baseline fingerprint rejects silent ignore."""
+        (repo / "notes.md").write_text("initial scratch\n")
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Phase 1"}],
+            }]
+        })
+        assert sg(repo, ["init", "demo", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+
+        (repo / "src").mkdir()
+        (repo / "src" / "a.ts").write_text("export const a = 1;\n")
+        _git(repo, "add", "src/a.ts")
+        _git(repo, "commit", "-q", "-m", "add a")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+
+        # Another edit changes notes.md fingerprint after start-phase
+        (repo / "notes.md").write_text("modified scratch\n")
+        code, pkt_fail = sg(repo, ["review-packet", "p1"])
+        assert code == 1
+        assert pkt_fail["dirty_files"] == ["notes.md"]
+        assert pkt_fail["modified_since_baseline"] == ["notes.md"]
+        assert "ignore-dirty" in pkt_fail["hint"]
+
+        # Explicitly registering unrelated path unblocks review-packet even across ongoing edits
+        code, ig = sg(repo, ["ignore-dirty", "notes.md"])
+        assert code == 0
+        assert ig["blocking_dirty_files"] == []
+        assert ig["ignored_dirty_files"] == ["notes.md"]
+
+        (repo / "notes.md").write_text("modified a third time by sibling agent\n")
+        code, pkt_ok = sg(repo, ["review-packet", "p1"])
+        assert code == 0
+        assert pkt_ok["ignored_dirty_files"] == ["notes.md"]
+
+    def test_concurrent_unrelated_dirty_files_ignore_dirty_and_one_shot_flag(self, repo: Path):
+        """Mid-phase unrelated dirty files block by default, then unblock with explicit path/glob."""
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Add core feature"}],
+            }]
+        })
+        assert sg(repo, ["init", "demo", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+
+        (repo / "src").mkdir()
+        (repo / "src" / "core.ts").write_text("export const core = 1;\n")
+        _git(repo, "add", "src/core.ts")
+        _git(repo, "commit", "-q", "-m", "add core")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+
+        # Sibling agent dirties an unrelated subtree mid-phase
+        (repo / "billing").mkdir()
+        (repo / "billing" / "invoice.ts").write_text("export const wip = true;\n")
+
+        # Blocked by default
+        code, fail_out = sg(repo, ["review-packet", "p1"])
+        assert code == 1
+        assert fail_out["dirty_files"] == ["billing/invoice.ts"]
+
+        # Catch-all globs are strictly rejected
+        for bad_glob in ["*", "**", "**/*", ".", "../outside.ts"]:
+            assert sg(repo, ["ignore-dirty", bad_glob])[0] == 2
+            assert sg(repo, ["review-packet", "p1", "--ignore-dirty", bad_glob])[0] == 2
+
+        # One-shot --ignore-dirty works for review-packet & close-phase
+        code, pkt = sg(repo, ["review-packet", "p1", "--ignore-dirty", "billing/**"])
+        assert code == 0
+        assert pkt["ignored_dirty_files"] == ["billing/invoice.ts"]
+
+        review_path = repo / pkt["expected_review_json"]
+        review_path.write_text(json.dumps({
+            "phase_id": "p1",
+            "reviewed_sha": pkt["reviewed_sha"],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "src/core.ts:1"}],
+            "findings": [],
+            "summary": "Clean.",
+        }))
+        assert sg(repo, ["accept-review", "p1", str(review_path)])[0] == 0
+
+        # Without flag or persisted rule, close-phase still blocks
+        assert sg(repo, ["close-phase", "p1"])[0] == 1
+        # With persisted ignore-dirty, close-phase passes
+        assert sg(repo, ["ignore-dirty", "billing/**"])[0] == 0
+        code, closed = sg(repo, ["close-phase", "p1"])
+        assert code == 0
+        assert closed["ignored_dirty_files"] == ["billing/invoice.ts"]
+
+    def test_protected_phase_files_and_counterparts_can_never_be_ignored(self, repo: Path):
+        """Dirty files in git diff start_sha..HEAD or counterpart_files ALWAYS block even with ignore-dirty."""
+        (repo / "src").mkdir()
+        (repo / "src" / "seam.ts").write_text("export const seam = 1;\n")
+        _git(repo, "add", "src/seam.ts")
+        _git(repo, "commit", "-q", "-m", "add seam")
+
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{
+                    "id": "REQ-1",
+                    "summary": "Touch feature with seam counterpart",
+                    "counterpart_files": ["src/seam.ts"],
+                }],
+            }]
+        })
+        assert sg(repo, ["init", "demo", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+
+        (repo / "src" / "feature.ts").write_text("export const f = 1;\n")
+        _git(repo, "add", "src/feature.ts")
+        _git(repo, "commit", "-q", "-m", "add feature")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+
+        # 1. Dirty committed phase file cannot be ignored
+        (repo / "src" / "feature.ts").write_text("export const f = 2; // uncommitted edit\n")
+        code, ig_fail = sg(repo, ["ignore-dirty", "src/feature.ts"])
+        assert code == 1
+        assert "src/feature.ts" in ig_fail["protected_dirty_files"]
+        code, pkt_fail = sg(repo, ["review-packet", "p1", "--ignore-dirty", "src/feature.ts"])
+        assert code == 1
+        assert pkt_fail["protected_dirty_files"] == ["src/feature.ts"]
+
+        # Restore feature.ts, now dirty counterpart_file src/seam.ts
+        _git(repo, "checkout", "--", "src/feature.ts")
+        (repo / "src" / "seam.ts").write_text("export const seam = 999;\n")
+        code, ig_fail2 = sg(repo, ["ignore-dirty", "src/seam.ts"])
+        assert code == 1
+        assert "src/seam.ts" in ig_fail2["protected_dirty_files"]
+        code, pkt_fail2 = sg(repo, ["review-packet", "p1", "--ignore-dirty", "src/**"])
+        assert code == 1
+        assert pkt_fail2["protected_dirty_files"] == ["src/seam.ts"]
+
+    def test_untracked_ignored_file_cannot_fake_must_define_or_bypass_via_post_check_ignore(self, repo: Path):
+        """An untracked file cannot satisfy must_define via ignore-dirty, even if ignored after check-phase."""
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{
+                    "id": "REQ-1",
+                    "summary": "Define realSymbol in committed production file",
+                    "must_define": ["export function realSymbol"],
+                }],
+            }]
+        })
+        assert sg(repo, ["init", "demo", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+
+        # Commit a file without realSymbol, leave realSymbol in an UNTRACKED file
+        (repo / "src").mkdir()
+        (repo / "src" / "stub.ts").write_text("export const x = 1;\n")
+        _git(repo, "add", "src/stub.ts")
+        _git(repo, "commit", "-q", "-m", "commit stub")
+        (repo / "src" / "uncommitted.ts").write_text("export function realSymbol() { return 1; }\n")
+
+        # check-phase passes on working tree, but records checked_clean=False because uncommitted.ts is unignored
+        code, chk1 = sg(repo, ["check-phase", "p1"])
+        assert code == 0
+        assert chk1["blocking_dirty_files"] == ["src/uncommitted.ts"]
+
+        # Attempting to ignore src/uncommitted.ts AFTER check-phase MUST NOT let review-packet pass!
+        assert sg(repo, ["ignore-dirty", "src/uncommitted.ts"])[0] == 0
+        code, pkt_fail = sg(repo, ["review-packet", "p1"])
+        assert code == 1
+        assert "unignored dirty files" in pkt_fail["error"]
+
+        # Re-running check-phase now excludes ignored untracked src/uncommitted.ts -> must_define FAILS!
+        code, chk2 = sg(repo, ["check-phase", "p1"])
+        assert code == 1
+        assert any(f["check"] == "must_define" for f in chk2["failures"])
+
+    def test_manifest_ignore_dirty_globs_validation(self, repo: Path):
+        mp_bad = _write_manifest(repo, {
+            "ignore_dirty_globs": ["**"],
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Test"}],
+            }],
+        })
+        code, out = sg(repo, ["validate-manifest", str(mp_bad)])
+        assert code == 1
+        assert any("ignore_dirty_globs" in e for e in out["errors"])
+
+        mp_ok = _write_manifest(repo, {
+            "ignore_dirty_globs": ["local-notes/**"],
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Test"}],
+            }],
+        })
+        assert sg(repo, ["validate-manifest", str(mp_ok)])[0] == 0
