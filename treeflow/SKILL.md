@@ -19,19 +19,19 @@ TreeFlow runs in two phases:
 
 ## Rules
 
-1. **NEVER touch project source code.** Edit only `.beads/` files and run `bd` / `tf.py` commands. NEVER run `git add` or `git commit` on source files. If a worker leaves uncommitted source files, message that worker to commit or re-dispatch.
+1. **Do not touch project source code.** Edit only `.beads/` files and run `bd` / `tf.py` commands. Do not run `git add` or `git commit` on source files. If a worker leaves uncommitted source files, message that worker to commit or re-dispatch.
 2. **Beads is truth.** Record every task and strategic state change in Beads.
-3. **Name workers by domain.** Spawn workers as `{domain}-{N}` (e.g., `commands-1`, `react-ui-1`). NEVER use task-based names.
+3. **Name workers by domain.** Spawn workers as `{domain}-{N}` (e.g., `commands-1`, `react-ui-1`). Do not use task-based names.
 4. **Store summaries only.** Pass a 1-line summary, bead ID, and context % to `tf.py notify`. Discard full `<task-notification>` `<result>` text, code, and diffs.
 5. **Layer worker context.** Provide structured layers (project > epic > feature > task), not a monolithic blob. See [CONTEXT-MANAGEMENT.md](CONTEXT-MANAGEMENT.md).
-6. **Respect file boundaries.** NEVER run parallel workers that edit the same file.
+6. **Respect file boundaries.** Do not run parallel workers that edit the same file.
 7. **Keep output compact.** Pipe raw `bd` calls through `--json | jq -c`. Prefer `tf.py close` and `tf.py dep` over raw `bd close` / `bd dep` (normalized JSON, idempotent).
 8. **Enforce worker close.**
-   - Workers MUST close beads with `python3 .beads/tf.py worker-close` (validates commits, untracked files, added dead-code markers, and `--ac-results`; updates `shipped-apis.md`).
-   - If a worker skips `worker-close`, `tf.py notify` does NOT auto-close. It marks the worker `needs_verification` and returns `{"ok":false,"action":"verify_and_close"}`. Inspect git state, verify, then close explicitly or re-dispatch.
-   - File discovered out-of-scope work via `tf.py discover` or as an epic sibling. NEVER use `bd create --parent <in-flight-epic>` (open children block `bd close <epic>`). If deferred children remain at session end, close the epic with `bd close <epic> --force`.
+   - Workers must close beads with `python3 .beads/tf.py worker-close` (validates commits, untracked files, added dead-code markers, and `--ac-results`; updates `shipped-apis.md`).
+   - If a worker skips `worker-close`, `tf.py notify` does not auto-close. It marks the worker `needs_verification` and returns `{"ok":false,"action":"verify_and_close"}`. Inspect git state, verify, then close explicitly or re-dispatch.
+   - File discovered out-of-scope work via `tf.py discover` or as an epic sibling. Do not use `bd create --parent <in-flight-epic>` (open children block `bd close <epic>`). If deferred children remain at session end, close the epic with `bd close <epic> --force`.
 9. **Size batches by context budget.** Batch related small beads until estimated worker context reaches ~60–70% of `context_cap` (`tf.py init --context-cap`). One subsystem + tests bead is a full worker.
-10. **Mutate state only through `tf.py`.** NEVER hand-edit `registry.json`.
+10. **Mutate state only through `tf.py`.** Do not hand-edit `registry.json`.
 
 ## Token Efficiency
 
@@ -44,13 +44,13 @@ TreeFlow runs in two phases:
 
 | Input shape | Action |
 |---|---|
-| Create, list, update, or close beads only (no execution) | Run `bd` directly (`bd create -f plan.md --json`, `bd list --json --limit 100 \| jq -c`). Do NOT init `tf.py`. STOP. |
+| Create, list, update, or close beads only (no execution) | Run `bd` directly (`bd create -f plan.md --json`, `bd list --json --limit 100 \| jq -c`). Do not init `tf.py`; stop after the `bd` command. |
 | Sculptor artifacts (`plan.md` + `spec.md` + `idea.md`) | Run `/sculptor export-beads`, then follow [Sculptor Import](#sculptor-import). |
 | Raw `plan.md` without sculptor artifacts | Run `/sculptor` to produce a contract-first plan, spec coverage matrix, and graph, then import. |
 | `beads-graph.jsonl` provided | Run `tf.py import-graph <file>` → `tf.py init` → [SKILL-DISPATCH.md](SKILL-DISPATCH.md). |
 | Worker dispatch needed | Read [SKILL-DISPATCH.md](SKILL-DISPATCH.md), then run [Entry Protocol](#entry-protocol). |
 
-Trust the plan. Do NOT re-explore project source code during orchestration; workers read source when they execute.
+Trust the plan. Do not re-explore project source code during orchestration; workers read source when they execute.
 
 ### Sculptor Import
 
@@ -66,14 +66,14 @@ After `/sculptor export-beads <idea-dir>`:
 | Mode | Behavior |
 |---|---|
 | `sequential` (default) | Run one worker (or one domain-coherent batch) at a time. Verify build/tests between dispatches. Prevents cross-file seam drift and shared-worktree build interference. |
-| `parallel` | Opt-in parallel waves via `tf.py wave-plan` (max 6 concurrent workers). Use ONLY for strictly disjoint packages or mechanical migrations guarded by a compiler/lint oracle. |
+| `parallel` | Opt-in parallel waves via `tf.py wave-plan` (max 6 concurrent workers). Use only for strictly disjoint packages or mechanical migrations guarded by a compiler/lint oracle. |
 | `auto` | Run sequential within each phase; run parallel only across independent phases with zero shared code. |
 
 ## Entry Protocol
 
 ### Harness Verbs (`dispatch` ≠ `spawn`)
 
-`tf.py dispatch` records state in `registry.json`; it NEVER launches an agent. Use your harness verbs for lifecycle actions:
+`tf.py dispatch` records state in `registry.json`; it does not launch an agent. Use your harness verbs for lifecycle actions:
 
 | Abstract verb | omp | Claude Code |
 |---|---|---|
@@ -115,7 +115,7 @@ python3 .beads/tf.py bd-path  # pre-dispatch smoke check; fix registry.json if w
 
 ## Core Commands
 
-> **CRITICAL:** Use `tf.py dep <blocker> <blocked>` for blocking deps — NEVER `bd dep add A B` (reversed argument order).
+> **Critical:** Use `tf.py dep <blocker> <blocked>` for blocking deps — NEVER `bd dep add A B` (reversed argument order).
 
 ```bash
 python3 .beads/tf.py init {plan-name} [--bd-path PATH] [--worker-model MODEL] [--idle-timeout N] [--mode sequential|parallel|auto]
@@ -148,11 +148,11 @@ For manual batch creation without a graph, run `bd create -f plan.md --json`.
 
 ## Planning Mode
 
-Write a plan via `/sculptor` or directly, then import via `import-graph` or `bd create -f`. Every task description MUST include:
+Write a plan via `/sculptor` or directly, then import via `import-graph` or `bd create -f`. Every task description must include:
 1. **Target files** (`Files (new):`, `Files (modifies):`) — required for `conflict-check`.
 2. **Parallel markers** (`[parallel]`) — only on tasks with zero cross-dependencies.
 3. **Observable acceptance criteria** (`AC:`) — testable end-to-end behavior, not "function exists".
-4. **Spec citations** (`Spec: spec.md §N`) — every spec section MUST map to ≥1 task.
+4. **Spec citations** (`Spec: spec.md §N`) — every spec section must map to ≥1 task.
 
 Full rules (batching, soft-deps, verbatim identifiers, consumers, `Counterparts:`, `Negative-Boundary:`): [PLANNING.md](PLANNING.md).
 
@@ -167,13 +167,13 @@ Details: [CONTEXT-MANAGEMENT.md](CONTEXT-MANAGEMENT.md).
 
 ## Session End Protocol
 
-1. **Run the strictest gate** (the pre-push hook / CI command, including lint — never a weaker subset). If it fails, dispatch a fix worker.
+1. **Run the strictest gate** (the pre-push hook / CI command, including lint — not a weaker subset). If it fails, dispatch a fix worker.
 2. **Spot-check real behavior** (tests passing ≠ feature working): execute 2–3 primary CLI/API/UI flows and ≥1 edge-case AC. If broken, dispatch a fix worker.
 3. **Push:**
    ```bash
    git remote -v | grep -q push && git push || echo "No remote configured, skipping push."
    ```
-   Do NOT run deprecated `bd sync`.
+   Do not run deprecated `bd sync`.
 4. **Optional (high-stakes features):** Recommend an independent post-session verification run with zero orchestrator history against live services.
 
 Troubleshooting and error recovery: [TROUBLESHOOTING.md](TROUBLESHOOTING.md).

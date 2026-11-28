@@ -48,4 +48,4 @@ Positive targets for the behaviors that most often drift. Hard guardrails are st
 - Gate integration on `tf.py phase-gate` returning `pass: true`.
 - Trust the stored `bd_path` — the macOS sandbox blocks `stat()` on agent subprocess paths even when `execve` works, so `Path.exists()`/`shutil.which()` give false negatives.
 - Run the pre-dispatch smoke test (`tf.py bd-path`) so infrastructure bugs surface before workers hit them.
-- Call `bd list` with `--limit 500` when using `bd` directly (it defaults to 50 and silently truncates); `tf.py` handles this internally.
+- Call `bd list` with `--limit 500` when using `bd` directly (it defaults to 50 and silently truncates); `tf.py` passes `--limit 500` automatically.

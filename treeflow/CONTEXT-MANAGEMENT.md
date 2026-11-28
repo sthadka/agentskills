@@ -111,7 +111,7 @@ Optional, per-feature. Created when a feature has multiple tasks that need share
 When a worker completes and closes its bead:
 
 1. Record completion via `tf.py notify` (updates registry atomically)
-2. Extract summary from notification and append to the appropriate context layer:
+2. Extract summary from notification and append to the matching context layer:
    - Task summary → epic context file (under `## Completed Tasks`)
    - Feature-level decisions → feature context file
    - Project-level decisions → `worker-context.md`

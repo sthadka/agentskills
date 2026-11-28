@@ -8,7 +8,7 @@ Run once after planning. A fresh post-planning agent starts here.
 
 1. **Choose worker model:** Ask the user only if they want a different model tier. Valid `--worker-model` values are aliases (`sonnet`, `opus`, `haiku`); full model IDs fail. Best default: omit `--worker-model` so workers inherit the orchestrator's model.
 2. **Discover the strictest gate:** Inspect `.git/hooks/pre-push`, `Makefile` (`ci`, `lint`, `check`), and `.github/workflows/*.yml`. Capture the exact command `git push` / CI enforces (including linters like `golangci-lint`, `staticcheck`, `eslint`, `ruff`). A weaker gate causes late push-time rejections.
-   - If the full gate is slow, run fast build between workers and the full gate at phase gates and session end. NEVER make a phase gate weaker than the push gate.
+   - If the full gate is slow, run fast build between workers and the full gate at phase gates and session end. Do not make a phase gate weaker than the push gate.
 3. **Initialize state:**
    ```bash
    python3 ~/.claude/skills/treeflow/tf.py init {plan-name} --bd-path "$(which bd 2>/dev/null || echo bd)" [--worker-model MODEL] [--build-cmd "CMD"]
@@ -30,16 +30,18 @@ ready → pick highest priority → worker-prompt → spawn → dispatch → wai
 - Run **one worker** (or one domain-coherent batch) at a time. Skip `wave-plan` and `conflict-check`.
 - After every completion, run `tf.py verify --build-cmd "..."` (build-only by default; see [Gate Discipline](#gate-discipline)).
 - `worker-close` and `notify --files` automatically update `shipped-apis.md`, which `worker-prompt` injects into the next worker.
-- Close trivial checks (e.g., version/tool verification) directly via `tf.py close` — do NOT spawn workers for them.
+- Close trivial checks (e.g., version/tool verification) directly via `tf.py close` — do not spawn workers for them.
 - At phase boundaries, run `phase-complete` (contracts + fresh-context review + summary).
 
 ### Gate Discipline
 
 - **Default wave/step gates to build-only (`tf.py verify --build-cmd "..."`).** Bare test commands (`go test ./...`, `pytest`) trigger slow, costly live runs when cloud env vars (`GOOGLE_CLOUD_PROJECT`, `ANTHROPIC_VERTEX_PROJECT_ID`, `AWS_PROFILE`, `OPENAI_API_KEY`) are set. Pass `--test-cmd "..." --live` only when you intentionally want tests (prefer `-short`).
-- **NEVER chain state updates with slow test commands** (e.g., do NOT run `notify ... && verify --test-cmd ... && ready`). A test timeout aborts the chain after `notify` already mutated state.
-- **Live/"do not mock" beads MUST ship a skip-guard** (`@pytest.mark.live` + probe-and-skip, Go `//go:build live`, Rust `#[ignore]`) so offline gates stay green with zero spend. See [WORKER-PROMPT.md](WORKER-PROMPT.md) § Live-Test Skip-Guard.
+- **Do not chain state updates with slow test commands** (e.g., do not run `notify ... && verify --test-cmd ... && ready`). A test timeout aborts the chain after `notify` already mutated state.
+- **Live/"do not mock" beads must ship a skip-guard** (`@pytest.mark.live` + probe-and-skip, Go `//go:build live`, Rust `#[ignore]`) so offline gates stay green with zero spend. See [WORKER-PROMPT.md](WORKER-PROMPT.md) § Live-Test Skip-Guard.
 - **Flat-task mode (no epic hierarchy):** Skip `phase-gate` and `phase-complete`; run `tf.py verify --build-cmd "..."` after Wave 1 and every 2–3 waves.
 - **Integration-bead phase gates (epic exists, no `phase-complete`):** Still run `tf.py spec-trace --spec .beads/spec.md --phase {N} --strict` (when a spec exists) and emit `phase-{N}.md` with `## Key Interfaces` (via `tf.py phase-summary`) so downstream prompts stay lean.
+
+## Finding & Parallelizing Work
 
 ### 1. Find Ready Work
 
@@ -62,7 +64,7 @@ python3 .beads/tf.py wave-plan --beads bead1,bead2,bead3
 
 Key output fields:
 - `safe`: no file overlap; safe to parallelize.
-- `conflicts` / `modify_conflicts` / `serial`: hard file overlaps; MUST serialize.
+- `conflicts` / `modify_conflicts` / `serial`: hard file overlaps; must serialize.
 - `low_risk`: same file with distinct `[section]` annotations (e.g., `Files (modifies): src/config.rs [StorageConfig]`); safe to parallelize.
 - `soft_deps`: `depends_on:` hints; serialize without blocking readiness.
 - `sibling_roles`: ≥3 beads owning distinct files in one role dir (e.g., `sources/*.py`). File-safe, interface-risky.
@@ -73,6 +75,8 @@ Parallelism rules:
 3. **Cap concurrency at 6 workers.** Never exceed the count of independent ready beads.
 4. **Serialize same-package name collisions and accumulator files** (CLI entry points, route tables, registries) even if file sets look disjoint.
 5. **Batch small same-domain tasks** (3+ small tasks) into one worker until estimated context hits ~60–70%.
+
+## Worker Selection & Dispatch
 
 ### 3. Select or Reuse Workers
 
@@ -89,7 +93,7 @@ Reuse decision order:
 1. `reuse_enforced: true` → reuse freshest idle worker (lowest `idle_min`) via `SendMessage`.
 2. Matching skill domain in `available` with `idle_min <= 6` → reuse via `SendMessage`.
 3. `idle_min > 8` or no match → spawn fresh.
-4. If `SendMessage` fails → retire worker (`tf.py retire <worker>`) and spawn fresh. Do NOT retry.
+4. If `SendMessage` fails → retire worker (`tf.py retire <worker>`) and spawn fresh. Do not retry.
 
 </details>
 
@@ -135,9 +139,11 @@ SendMessage:
 
 ### Waiting for Workers
 
-- NEVER poll `git log`, `git status`, or `wc -l`. Wait for harness notifications.
+- Do not poll `git log`, `git status`, or `wc -l`. Wait for harness notifications.
 - Safety net: run `tf.py stalled --threshold-mins 20` every 5–10 min during long runs.
 - If `tf.py notify` returns `late: true` (duplicate delivery after compaction/re-render): treat as a **silent no-op** — emit zero narration and take zero action.
+
+## Completions & Phase Gates
 
 ### 6. Process Completions
 
@@ -175,7 +181,7 @@ On `<task-notification>`:
      1. Run `python3 .beads/tf.py sibling-sweep --review-json .beads/context-{plan}/review-phase-{N}.json --write-file` to expand every `sibling_pattern` across `scope_paths`.
      2. Dispatch fix worker(s) with findings + sweep checklist.
      3. Re-run fresh reviewer and `review-gate` against the new `HEAD`.
-   - Once `review-gate` passes, re-run `phase-complete` (use `--skip-review` ONLY for non-code/docs phases):
+   - Once `review-gate` passes, re-run `phase-complete` (use `--skip-review` only for non-code/docs phases):
      - Run `python3 .beads/tf.py spec-trace --spec .beads/spec.md --phase {N} --strict` when a spec exists.
      - If `build: "fail"`, dispatch a fix worker before starting the next phase.
      - When clean, `phase-{N}.md` is written; proceed to the next phase.
@@ -195,7 +201,9 @@ Rule: worker touched the bead → `notify`; no worker dispatched → `close`.
 
 Every 2–3 waves, write a checkpoint with `python3 .beads/tf.py phase-summary --epics {epic-ids}` (or save `tf.py status` in flat-task mode) so post-compaction recovery reads a compact digest.
 
-### 7. Detect and Handle Stalled Workers
+## Stall & Failure Recovery
+
+### 7. Detect and Recover Stalled Workers
 
 Workers emit heartbeats on `claim`, `block`, `discover`, `worker-close`, and explicit `tf.py heartbeat`. >20 min silence triggers a stall flag (`tf.py stalled`, `tf.py sync`, `tf.py status`).
 
@@ -203,7 +211,7 @@ When stalled:
 1. If `SendMessage` is available and `idle_min <= 6`, send a status check.
 2. If no reply after ~5 min (or no `SendMessage`): `tf.py retire <worker>`, `bd update <id> --status open`, spawn fresh.
 3. If a bead stalls twice: stop retrying and escalate to the user.
-4. **NEVER kill workers** — let them exit or retire them in registry.
+4. **Do not kill workers** — let them exit or retire them in registry.
 5. **Mandatory post-SendMessage claim check:** Verify `bd show <bead_id> --json | jq -c '.[0].status'` flips from `"open"` to `"in_progress"` within ~5 min; if still `"open"`, retire and spawn fresh.
 
 ### 8. Worker Failure Recovery
@@ -230,7 +238,7 @@ After context compaction, reorient in order before dispatching:
 2. `python3 .beads/tf.py registry` — worker states, beads, context %.
 3. `python3 .beads/tf.py recover` — orphaned `in_progress` beads with no active worker.
 4. `python3 .beads/tf.py ready` — dispatchable tasks.
-5. Process queued notifications via `tf.py notify` BEFORE spawning new workers.
-6. Read `.beads/context-*/worker-context.md` and latest `phase-*.md` if needed.
+5. Process queued notifications via `tf.py notify` before spawning new workers.
+6. If conventions or prior phase contracts are missing after compaction, read `.beads/context-*/worker-context.md` and the latest `phase-*.md`.
 
 Trust `registry.json` over compaction summaries. Retire pre-compaction workers and spawn fresh.
