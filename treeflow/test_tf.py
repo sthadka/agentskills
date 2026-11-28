@@ -3358,8 +3358,8 @@ class TestConflictCheckSections:
 
 class TestWavePlan:
     def test_independent_beads_in_same_wave(self, workspace, bd_stub):
-        """Beads touching different files should be in the same wave."""
-        tf(workspace, ["init", "test", "--bd-path", bd_stub])
+        """In explicit parallel mode, beads touching different files should be in the same wave."""
+        tf(workspace, ["init", "test", "--bd-path", bd_stub, "--mode", "parallel"])
 
         beads = [
             {"id": "b1", "title": "T1", "description": "Fix\n\nFiles: `src/a.rs`"},
@@ -3376,7 +3376,7 @@ class TestWavePlan:
 
     def test_conflicting_beads_in_different_waves(self, workspace, bd_stub):
         """Beads touching the same file should be in different waves."""
-        tf(workspace, ["init", "test", "--bd-path", bd_stub])
+        tf(workspace, ["init", "test", "--bd-path", bd_stub, "--mode", "parallel"])
 
         # Both beads will get the same bd show response (stub limitation)
         # so they'll have the same files → conflict → 2 waves
@@ -3387,14 +3387,13 @@ class TestWavePlan:
         assert out["total_waves"] == 2
 
     def test_wave_plan_with_no_files(self, workspace, bd_stub):
-        """Beads without parseable files should appear in unparseable."""
-        tf(workspace, ["init", "test", "--bd-path", bd_stub])
+        """Beads without parseable files should appear in unparseable in parallel mode."""
+        tf(workspace, ["init", "test", "--bd-path", bd_stub, "--mode", "parallel"])
         bead = {"id": "b1", "title": "T1", "description": "Do something vague"}
         out = tf(workspace, ["wave-plan", "--beads", "b1"],
                  env={"BD_STUB_RESPONSE": json.dumps(bead)})
         assert out["ok"] is True
         assert "unparseable" in out
-
 
 # ── Configurable Idle Timeout Tests ───────────────────────────
 
@@ -3908,8 +3907,13 @@ class TestWorkerCloseFileValidation:
 
 
 class TestInitMode:
-    def test_default_mode_is_parallel(self, workspace):
+    def test_default_mode_is_sequential(self, workspace):
         tf(workspace, ["init", "test", "--bd-path", "/usr/bin/bd"])
+        reg = load_registry(workspace)
+        assert reg["settings"]["dispatch_mode"] == "sequential"
+
+    def test_parallel_mode(self, workspace):
+        tf(workspace, ["init", "test", "--bd-path", "/usr/bin/bd", "--mode", "parallel"])
         reg = load_registry(workspace)
         assert reg["settings"]["dispatch_mode"] == "parallel"
 
@@ -3922,7 +3926,6 @@ class TestInitMode:
         tf(workspace, ["init", "test", "--bd-path", "/usr/bin/bd", "--mode", "auto"])
         reg = load_registry(workspace)
         assert reg["settings"]["dispatch_mode"] == "auto"
-
     def test_context_cap_default(self, workspace):
         tf(workspace, ["init", "test", "--bd-path", "/usr/bin/bd"])
         reg = load_registry(workspace)
@@ -3957,14 +3960,13 @@ class TestWavePlanSequential:
             assert len(wave["beads"]) == 1
 
     def test_parallel_mode_groups_independent_beads(self, workspace, bd_stub):
-        """In parallel mode (default), independent beads are in the same wave."""
-        tf(workspace, ["init", "test", "--bd-path", bd_stub])
+        """In explicit parallel mode, independent beads are grouped without sequential mode tag."""
+        tf(workspace, ["init", "test", "--bd-path", bd_stub, "--mode", "parallel"])
         bead = {"id": "b1", "title": "T1", "description": "Fix\n\nFiles: `src/a.rs`"}
         out = tf(workspace, ["wave-plan", "--beads", "b1"],
                  env={"BD_STUB_RESPONSE": json.dumps(bead)})
         assert out["ok"] is True
         assert "mode" not in out  # parallel mode doesn't add mode field
-
 
 # ── AC Results Tests ──────────────────────────────────────────
 

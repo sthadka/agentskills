@@ -248,10 +248,9 @@ When a `<task-notification>` arrives:
 
 **Rule of thumb:** If a worker touched the bead, use `notify` (it records worker metadata, updates registry, and auto-closes). If the orchestrator handled it without dispatching, use `close`.
 
-### Sequential Mode — Quick Loop
+### Sequential Mode (Default) — Quick Loop
 
-When `--mode sequential` is set, the orchestration loop simplifies to:
-
+`--mode sequential` is the default dispatch mode. The orchestration loop simplifies to:
 ```
 ready → pick highest priority → write prompt → dispatch → wait → notify → verify build → repeat
 ```

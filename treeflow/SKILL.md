@@ -76,8 +76,8 @@ Trust the plan: a prior planning session already explored the codebase. Workers 
 
 | Mode | Behavior |
 |---|---|
-| `parallel` (default) | Parallel waves via `tf.py wave-plan`; up to 6 concurrent workers. |
-| `sequential` | One worker (or one verified-safe batch) at a time; an architect checkpoint verifies coherence and refines pending tasks after each. Use when quality > speed. |
+| `sequential` (default) | One worker (or one domain-coherent batch) at a time; verify build/tests and check coherence between dispatches. Eliminates cross-file seam drift and shared-worktree build interference. |
+| `parallel` | Opt-in parallel waves via `tf.py wave-plan` (up to 6 concurrent workers). Use only for strictly disjoint packages or mechanical migrations guarded by a compiler/lint oracle. |
 | `auto` | Sequential within a phase, parallel across truly independent phases (e.g. frontend + backend with no shared code). |
 
 ## Entry Protocol

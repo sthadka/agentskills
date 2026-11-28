@@ -458,7 +458,7 @@ def cmd_init(args: argparse.Namespace) -> None:
     bd_path = getattr(args, "bd_path", "") or _resolve_bd()
     worker_model = getattr(args, "worker_model", "") or ""
     build_cmd = getattr(args, "build_cmd", "") or ""
-    dispatch_mode = getattr(args, "dispatch_mode", "") or "parallel"
+    dispatch_mode = getattr(args, "dispatch_mode", "") or "sequential"
     context_cap = getattr(args, "context_cap", 0) or 120000
     data = {
         "plan_name": args.plan_name,
@@ -1726,7 +1726,7 @@ def cmd_wave_plan(args: argparse.Namespace) -> None:
         return False
 
     # In sequential mode, each bead gets its own wave (no parallelism)
-    dispatch_mode = reg.get("settings", {}).get("dispatch_mode", "parallel")
+    dispatch_mode = reg.get("settings", {}).get("dispatch_mode", "sequential")
     if dispatch_mode == "sequential":
         waves_seq: list[list[str]] = []
         assigned_seq: dict[str, int] = {}
@@ -4005,7 +4005,7 @@ def main() -> None:
     s.add_argument("--worker-model", default="", dest="worker_model")
     s.add_argument("--idle-timeout", type=int, default=0, dest="idle_timeout")
     s.add_argument("--build-cmd", default="", dest="build_cmd")
-    s.add_argument("--mode", choices=["sequential", "parallel", "auto"], default="parallel", dest="dispatch_mode")
+    s.add_argument("--mode", choices=["sequential", "parallel", "auto"], default="sequential", dest="dispatch_mode")
     s.add_argument("--context-cap", type=int, default=120000, dest="context_cap")
 
     # dispatch
