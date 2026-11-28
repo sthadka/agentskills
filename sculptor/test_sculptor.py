@@ -530,7 +530,7 @@ class TestLintPlan:
         "- [ ] 1.3: Build c\n  - AC: c\n"
     )
 
-    def test_parallel_nudge_when_serial_tasks(self, tmp_path):
+    def test_parallel_nudge_is_advisory_when_serial_tasks(self, tmp_path):
         f = tmp_path / "plan.md"
         plan = self.GOOD_PLAN.replace(
             "## Phase 1: Core\n- [ ] 1.1: Build it\n  - AC: it builds\n",
@@ -538,9 +538,8 @@ class TestLintPlan:
         )
         f.write_text(plan)
         r = sculptor(["lint-plan", str(f)])
-        assert r["returncode"] == 1
+        assert r["returncode"] == 0
         assert "no [parallel] markers" in r["stdout"]
-
     def test_no_parallel_nudge_when_marked(self, tmp_path):
         f = tmp_path / "plan.md"
         plan = self.GOOD_PLAN.replace(
@@ -2164,3 +2163,75 @@ class TestSpecCoverageInGraph:
         graph = generate_graph_plan(plan, "desc")
         epic = next(n for n in graph["nodes"] if n["key"] == "epic")
         assert "notes" not in epic
+
+
+# ── Phase Size Advisory & Contracts Export Tests ─────────────
+
+
+class TestPhaseSizeAndContractsExport:
+    def test_lint_plan_warns_when_phase_exceeds_15_files(self, tmp_path):
+        subtasks = "\n".join(f"  - [ ] Create `src/f{i}.py`" for i in range(16))
+        plan = (
+            "# Implementation Plan: BigPhase\n\n"
+            "## Setup\n"
+            "- [ ] S1: Init\n"
+            "  - AC: ready\n\n"
+            "## Phase 1: Everything\n"
+            "- [ ] 1.1: Build lots of files\n"
+            f"{subtasks}\n"
+            "  - AC: works\n\n"
+            "## Cross-worker Invariants\nNone\n\n"
+            "## Dependencies\nNone\n\n"
+            "## Risks\nNone\n"
+        )
+        f = tmp_path / "plan.md"
+        f.write_text(plan)
+        r = sculptor(["lint-plan", str(f)])
+        assert r["returncode"] == 0
+        assert "declares 16 files (>15)" in r["stdout"]
+
+    def test_export_beads_compiles_contracts_json(self, tmp_path):
+        idea = tmp_path / "my-idea"
+        idea.mkdir()
+        (idea / "plan.md").write_text(textwrap.dedent("""\
+            # Implementation Plan: ContractsDemo
+
+            ## Setup
+            - [ ] S1: Init
+              - AC: ready
+
+            ## Phase 1: Core
+            - [ ] Task 1: Store module
+              - AC: works
+            - [ ] Task 2: Command handler
+              - AC: works
+
+            ## Interface Contracts
+
+            | Producer Task | Consumer Task | Contract |
+            |---|---|---|
+            | Task 1: Store module | Task 2: Command handler | `add_subscription(channel_id)` — channel exists |
+
+            ## Cross-worker Invariants
+            - BANNED `INSERT OR REPLACE` in `internal/` — use explicit upsert
+
+            ## Dependencies
+            None
+
+            ## Risks
+            None
+        """))
+        r = sculptor(["export-beads", str(idea)])
+        assert r["returncode"] == 0
+        contracts_path = idea / ".beads" / "contracts.json"
+        assert contracts_path.exists()
+        data = json.loads(contracts_path.read_text())
+        phases = {p["id"]: p["requirements"] for p in data["phases"]}
+        assert "phase-1" in phases
+        assert any("add_subscription" in req.get("must_define", []) for req in phases["phase-1"])
+        assert "all" in phases
+        assert any(
+            item["pattern"] == "INSERT OR REPLACE" and item.get("paths") == ["internal/"]
+            for req in phases["all"]
+            for item in req.get("must_not_exist", [])
+        )

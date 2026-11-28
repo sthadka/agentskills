@@ -678,7 +678,7 @@ def cmd_lint_plan(args: list[str]) -> int:
     text = filepath.read_text()
     lines = text.splitlines()
     issues = []
-
+    notes = []
     # 1. Every top-level task should have an AC line
     task_re = re.compile(r'^- \[ \] .+')
     ac_re = re.compile(r'^\s+- AC:')
@@ -805,18 +805,36 @@ def cmd_lint_plan(args: list[str]) -> int:
             if not has_dedicated:
                 issues.append(f'Cross-cutting requirement has no dedicated task: "{requirement}"')
 
-    # 8b. Parallelism annotation nudge — a non-setup phase with several tasks but no
-    #     [parallel] markers gets serialized on export, forcing graph surgery downstream
-    #     (treeflow FEEDBACK-2026-09-02 Issue 2, recurring). Nudge the author to annotate.
+    # 8b. Parallelism annotation note — advisory only (treeflow defaults to sequential
+    #     dispatch; mark [parallel] only for genuinely disjoint tasks).
     for phase in plan_data['phases']:
         if phase.get('is_setup'):
             continue
         tasks = phase.get('tasks', [])
         if len(tasks) >= 3 and not phase.get('is_parallel') and not any(t.get('is_parallel') for t in tasks):
             name = phase.get('name', 'phase')
-            issues.append(
-                f'Phase "{name}" has {len(tasks)} tasks but no [parallel] markers — '
-                f'export will serialize them; mark independent tasks [parallel]'
+            notes.append(
+                f'Phase "{name}" has {len(tasks)} tasks with no [parallel] markers — '
+                f'export will serialize them (fine for sequential default; add [parallel] only for disjoint tasks)'
+            )
+
+    # 8c. Phase-size advisory — phases touching >15 files degrade fresh-context review recall
+    for phase in plan_data['phases']:
+        if phase.get('is_setup'):
+            continue
+        phase_files: set[str] = set()
+        for task in phase.get('tasks', []):
+            phase_files.update(_extract_file_paths_from_subtasks(task))
+            task_blob = '\n'.join([task['description']] + task.get('body_lines', []) + task.get('extra_lines', []))
+            for fm in _SUBTASK_FILE_RE.finditer(task_blob):
+                p = fm.group(1)
+                if not re.match(r'^[a-z0-9-]+\.[a-z]{2,}/', p) and p != 'spec.md':
+                    phase_files.add(p)
+        if len(phase_files) > 15:
+            name = phase.get('name', 'phase')
+            notes.append(
+                f'Phase "{name}" declares {len(phase_files)} files (>15) — '
+                f'consider splitting so phase diffs stay small for adversarial review'
             )
 
     # 9. Remaining annotations
@@ -826,13 +844,20 @@ def cmd_lint_plan(args: list[str]) -> int:
 
     if not issues:
         print(f'PASS — {filepath.name} looks clean')
+        if notes:
+            print('\nAdvisory notes:')
+            for note in notes:
+                print(f'  ℹ {note}')
         return 0
 
     print(f'{len(issues)} issue(s) in {filepath.name}:\n')
     for issue in issues:
         print(f'  ✗ {issue}')
+    if notes:
+        print('\nAdvisory notes:')
+        for note in notes:
+            print(f'  ℹ {note}')
     return 1
-
 
 def cmd_lint_cross(args: list[str]) -> int:
     if not args:
@@ -1159,6 +1184,116 @@ def _extract_file_paths_from_subtasks(task: dict) -> list[str]:
             seen.add(qualified)
             paths.append(qualified)
     return paths
+
+
+def _parse_contract_symbol(raw: str) -> str:
+    """Normalize a backticked contract snippet into a greppable symbol name."""
+    s = raw.strip()
+    if s.startswith('--'):
+        return s.split()[0]
+    s = re.sub(r'^(?:fn|func|def|class|struct|type|interface|const|let|var|export)\s+', '', s)
+    s = s.split('(', 1)[0].strip()
+    # Take trailing identifier if qualified like pkg.Func or Type::method -> keep symbol
+    m = re.match(r'^[A-Za-z_][\w.-]*$', s)
+    return m.group(0) if m else ''
+
+
+def extract_contracts(plan_text: str, plan: dict) -> dict:
+    """Compile deterministic .beads/contracts.json from plan.md markdown sections.
+
+    Reads:
+      - `## Interface Contracts` table (| Producer Task | Consumer Task | Contract |)
+        -> must_define + must_consume (min_prod_files: 2)
+      - `## Cross-worker Invariants` lines matching `BANNED \`pattern\` [in \`path/\`]`
+        -> must_not_exist under phase "all"
+    """
+    # Build task-ref -> phase-id lookup
+    phase_map: dict[str, str] = {}
+    non_setup = 0
+    for phase in plan.get('phases', []):
+        if phase.get('is_setup'):
+            continue
+        non_setup += 1
+        pid = f'phase-{non_setup}'
+        for ti, task in enumerate(phase.get('tasks', []), 1):
+            slug = make_task_slug(task['description']).lower()
+            phase_map[slug] = pid
+            phase_map[f'task {ti}'] = pid
+            phase_map[f'{non_setup}.{ti}'] = pid
+            m_num = re.match(r'^(?:task\s+)?(\d+(?:\.\d+)?)', slug)
+            if m_num:
+                phase_map[f'task {m_num.group(1)}'] = pid
+                phase_map[m_num.group(1)] = pid
+
+    phase_reqs: dict[str, list[dict]] = {}
+
+    # 1. Parse ## Interface Contracts markdown table
+    lines = plan_text.splitlines()
+    in_ic = False
+    ic_idx = 0
+    for line in lines:
+        if re.match(r'^##\s+Interface Contracts\b', line, re.IGNORECASE):
+            in_ic = True
+            continue
+        if in_ic and line.startswith('## '):
+            in_ic = False
+            continue
+        if not in_ic or not line.strip().startswith('|'):
+            continue
+        cells = [c.strip() for c in line.strip().strip('|').split('|')]
+        if len(cells) < 3:
+            continue
+        if cells[0].lower().startswith('producer') or all(set(c) <= set('-: ') for c in cells):
+            continue
+        producer_cell, _consumer_cell, contract_cell = cells[0], cells[1], cells[2]
+        symbols: list[str] = []
+        for bm in re.finditer(r'`([^`]+)`', contract_cell):
+            sym = _parse_contract_symbol(bm.group(1))
+            if sym and sym not in symbols:
+                symbols.append(sym)
+        if not symbols:
+            continue
+        # Resolve phase from producer cell
+        p_lower = producer_cell.lower()
+        target_phase = 'all'
+        for key, pid in phase_map.items():
+            if key in p_lower:
+                target_phase = pid
+                break
+        ic_idx += 1
+        phase_reqs.setdefault(target_phase, []).append({
+            'id': f'IC-{ic_idx}',
+            'must_define': symbols,
+            'must_consume': [{'symbol': s, 'min_prod_files': 2} for s in symbols],
+        })
+
+    # 2. Parse BANNED patterns from ## Cross-worker Invariants
+    invariants_text = plan.get('invariants', '') or ''
+    inv_idx = 0
+    _banned_re = re.compile(
+        r'\bBANNED:?\s+`([^`]+)`(?:\s+in\s+`([^`]+)`)?',
+        re.IGNORECASE,
+    )
+    for m in _banned_re.finditer(invariants_text):
+        pattern = m.group(1).strip()
+        path = (m.group(2) or '').strip()
+        if not pattern:
+            continue
+        inv_idx += 1
+        entry: dict = {'pattern': pattern}
+        if path:
+            entry['paths'] = [path]
+        phase_reqs.setdefault('all', []).append({
+            'id': f'INV-{inv_idx}',
+            'must_not_exist': [entry],
+        })
+
+    phases_out = [
+        {'id': pid, 'requirements': reqs}
+        for pid, reqs in phase_reqs.items()
+        if reqs
+    ]
+    return {'phases': phases_out}
 
 
 _EDGE_CASE_ACS = [
@@ -1591,6 +1726,12 @@ def cmd_export_beads(args: list[str]) -> int:
         inv_out = beads_dir / 'invariants.md'
         inv_out.write_text(f'# Cross-worker Invariants\n\n{plan["invariants"]}\n')
 
+    contracts = extract_contracts(plan_path.read_text(), plan)
+    contracts_out = None
+    if contracts.get('phases'):
+        contracts_out = beads_dir / 'contracts.json'
+        contracts_out.write_text(json.dumps(contracts, indent=2) + '\n')
+
     travel_files = []
     # spec.md travels so `Spec: spec.md §…` citations in beads resolve in the
     # destination repo and treeflow's spec-trace has a spec of record.
@@ -1612,6 +1753,8 @@ def cmd_export_beads(args: list[str]) -> int:
     print(f'  {graph_out.relative_to(idea_dir)}  — bd create --graph input')
     if plan['invariants']:
         print(f'  .beads/invariants.md — cross-worker invariants')
+    if contracts_out:
+        print(f'  .beads/contracts.json — machine-verifiable phase contracts')
     travel_labels = {'spec.md': 'technical spec (spec-trace reference)',
                      'glossary.md': 'shared domain glossary',
                      'decision-tree.md': 'design decisions and rationale'}
