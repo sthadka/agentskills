@@ -78,7 +78,7 @@ Start with **[router](./router/SKILL.md)** (`/router`) — it maps the skills an
 |-------|------|-------------|------------|
 | [sculptor](./sculptor/SKILL.md) | Idea → spec + plan + beads graph via annotation cycles (writes only markdown) | Exploring, refining, or formalizing ideas into specs, PRDs, or plans | model |
 | [beadflow](./beadflow/SKILL.md) | Single-agent, bead-by-bead execution, low overhead | Builds that fit in 1-2 context windows (~5-15 tasks) | model |
-| [treeflow](./treeflow/SKILL.md) | Pure orchestrator dispatching parallel named workers | Large multi-phase builds (15-50+ tasks) or work too big for one window | model |
+| [treeflow](./treeflow/SKILL.md) | Pure orchestrator dispatching named workers (sequential default; parallel opt-in) | Large multi-phase builds (15-50+ tasks) or work too big for one window | model |
 | [reviewer](./reviewer/SKILL.md) | Adversarial code review with tech-stack checklists + report | Audits, spec compliance, production-readiness | model |
 
 beadflow vs treeflow tradeoffs: [ref/beadflow-vs-treeflow.md](./ref/beadflow-vs-treeflow.md).

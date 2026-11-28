@@ -25,7 +25,7 @@ flowchart LR
 
 2. **Execute the graph.** Pick the executor by size — both import sculptor's graph and its glossary:
    - **`/beadflow`** — you are the single executor, working the graph **bead by bead** yourself (sub-agents only for small `[parallel]` groups). Low overhead. For projects that fit in one or two context windows (~5-15 tasks).
-   - **`/treeflow`** — **pure orchestrator**: you never touch code, you dispatch the graph to named background **workers** across parallel waves, keeping the orchestrator lean. For work too big for one window, 15-50+ tasks, or repeating-domain phases where worker reuse pays off.
+   - **`/treeflow`** — **pure orchestrator**: you never touch code, you dispatch the graph to named background **workers** (sequential by default; opt-in parallel waves for disjoint packages), keeping the orchestrator lean. For work too big for one window, 15-50+ tasks, or repeating-domain phases.
 
    A beadflow session can be promoted to treeflow when context fills before you're halfway. Full tradeoffs and the decision flowchart: [beadflow-vs-treeflow.md](../ref/beadflow-vs-treeflow.md).
 
