@@ -95,6 +95,35 @@ Read [REPORT-TEMPLATE.md](REPORT-TEMPLATE.md) and produce the report following t
 
 Write the completed report to **`code-review.md`** in the project root, unless the user specifies a different output path.
 
+
+## Structured Gate Output (Optional — Phase-Gate Integration)
+
+When invoked as a fresh-context phase reviewer (e.g., by TreeFlow's `phase-complete` / `review-gate`), write the requested JSON report alongside or instead of `code-review.md` using:
+
+```json
+{
+  "reviewed_sha": "<exact git rev-parse HEAD>",
+  "traceability": [
+    {"req_id": "SPEC-1", "status": "COVERED|PARTIAL|MISSING", "evidence": "file:line"}
+  ],
+  "findings": [
+    {
+      "file": "path",
+      "line": 1,
+      "severity": "critical|high|medium|low",
+      "category": "spec_deviation|code_quality",
+      "issue": "expected vs actual",
+      "fix_suggestion": "how to fix",
+      "sibling_pattern": "regex or null",
+      "scope_paths": ["src/"]
+    }
+  ],
+  "summary": "concise assessment"
+}
+```
+
+- Populate `sibling_pattern` (a regex matching sibling occurrences of the same defect class) and `scope_paths` whenever a defect can recur across handlers/components/modules so automated sweeps catch every site in one pass. Set `sibling_pattern` to `null` for genuinely one-off issues.
+- Audit two-sided seams (parser↔serializer, token↔consumer, emitter↔listener) for real integration/seam tests exercising both sides without mocking the counterpart, and audit guard/suppression fixes for negative-boundary tests.
 ## Anti-Patterns (DO NOT DO)
 
 - **Skip Step 1** and jump straight to reading code — you will miss the spec, miscategorize the tech stack, and select wrong modules

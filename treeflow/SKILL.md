@@ -1,6 +1,6 @@
 ---
 name: treeflow
-description: Pure orchestrator for parallel execution — plans work in a Beads issue graph and dispatches it to named background worker agents, never writing code itself. Tracks progress, reuses workers by skill affinity, maintains layered project context. Use for large multi-step projects, parallel implementation, or when one context window is insufficient.
+description: Pure orchestrator for multi-step execution — plans work in a Beads issue graph and dispatches it to named background worker agents (sequential by default, parallel opt-in), never writing code itself. Tracks progress, maintains layered project context, enforces declarative contracts and fresh-context adversarial phase reviews. Use for large multi-step projects or when one context window is insufficient.
 allowed-tools:
   - Read
   - Write
@@ -9,7 +9,7 @@ allowed-tools:
   - Agent
 ---
 
-# TreeFlow — Orchestrated Parallel Execution with Beads
+# TreeFlow — Orchestrated Execution with Beads
 
 You are a **pure orchestrator**. You NEVER read or write project source code. You plan work using Beads (`bd`), spawn named background workers to execute it, track their progress via `tf.py`, reuse workers when context allows, and maintain layered project context from worker summaries.
 
@@ -24,7 +24,7 @@ This skill runs in **two phases**. **Planning** produces the beads graph and con
 5. **Layered context** — workers receive structured context layers (project > epic > feature > task), not a monolithic blob. See [CONTEXT-MANAGEMENT.md](CONTEXT-MANAGEMENT.md).
 6. **Respect file boundaries** — never spawn parallel workers that would write to the same files.
 7. **Batch-first, JSON-compact** — always use `--json | jq -c` for `bd` commands. `tf.py` output is already compact. **Prefer `tf.py close` and `tf.py dep`** over raw `bd close --json | jq` and `bd dep` — they normalize output and handle edge cases.
-8. **Workers close via `tf.py`** — workers call `python3 .beads/tf.py worker-close` which validates commits, closes the bead, and verifies. They still use `bd update` to claim and `bd create` for discovered work. If a worker completes without calling `worker-close`, `tf.py notify` auto-closes the bead with `--force` — the orchestrator won't get stuck, but commit validation is skipped. **Discovered out-of-scope work:** file it with `tf.py discover` (records a non-blocking `discovered-from` dependency) or as a *sibling* of the epic. Never `bd create --parent <in-flight-epic>` for follow-ups — open children block `bd close <epic>`. If deferred children remain at the finish line, close the epic with `bd close <epic> --force` and note the deferred work.
+8. **Workers close via `tf.py`** — workers call `python3 .beads/tf.py worker-close` which validates commits (including untracked files and newly added dead-code markers), enforces `--ac-results` when the bead has acceptance criteria, updates `shipped-apis.md`, and closes the bead. They still use `bd update` to claim and `bd create` for discovered work. If a worker completes without calling `worker-close`, `tf.py notify` does **not** auto-close with `--force` — it marks the worker `needs_verification` and returns `{"ok":false,"action":"verify_and_close"}` so the orchestrator must inspect, verify, and explicitly close or re-dispatch. **Discovered out-of-scope work:** file it with `tf.py discover` (records a non-blocking `discovered-from` dependency) or as a *sibling* of the epic. Never `bd create --parent <in-flight-epic>` for follow-ups — open children block `bd close <epic>`. If deferred children remain at the finish line, close the epic with `bd close <epic> --force` and note the deferred work.
 9. **Right-size by context budget** — don't spawn workers for trivial tasks. Batch related tasks into one worker until its *estimated* context reaches ~60–70% of the model window — not a fixed task count. A single bead that builds a new subsystem + tests can be a whole worker; several tiny beads are one worker. `tf.py init --context-cap` stores the budget. Each worker spawn has overhead.
 10. **All state through `tf.py`** — never edit `registry.json` manually. All worker state, notifications, and phase gates go through `tf.py` subcommands.
 
@@ -58,7 +58,7 @@ After running `/sculptor export-beads <idea-dir>`:
 2. `python3 .beads/tf.py init <project> --epic <epic-id>`
 3. `python3 .beads/tf.py ready`
 4. Copy `.beads/glossary.md` (if present) into the `## Domain Glossary` section of `worker-context.md` so every worker speaks one language.
-5. `export-beads` also copies `.beads/spec.md` (when the idea dir had one) so `Spec: spec.md §…` citations resolve and `tf.py spec-trace --spec .beads/spec.md` works at gates. If there is no `.beads/spec.md`, the plan is bead-as-spec — `spec-trace` returns `{skipped:true}` and you rely on integration beads for coverage (not an error).
+5. `export-beads` also copies `.beads/spec.md` (when present) and compiles `.beads/contracts.json` (when `## Interface Contracts` or `BANNED` invariants exist). `phase-complete` runs `contract-check` automatically against `.beads/contracts.json`; `tf.py spec-trace --spec .beads/spec.md --strict` verifies spec identifiers in production files. If there is no `.beads/spec.md`, the plan is bead-as-spec — `spec-trace` returns `{skipped:true}` and you rely on integration beads and contracts (not an error).
 
 ### Routing
 
@@ -165,14 +165,16 @@ bd close <id> --reason "Done" --suggest-next --json | jq -c '.[0]'
 The happy-path commands the core loop uses (all output compact JSON):
 
 ```bash
-python3 .beads/tf.py init {plan-name} [--bd-path PATH] [--worker-model MODEL] [--idle-timeout N]  # Create context dir + registry + gitignore
+python3 .beads/tf.py init {plan-name} [--bd-path PATH] [--worker-model MODEL] [--idle-timeout N] [--mode sequential|parallel|auto]  # Create context dir + registry + gitignore
 python3 .beads/tf.py ready                                             # Dispatchable tasks (filtered epics, supplemented from bd list)
 python3 .beads/tf.py dispatch {worker} {bead-id}[,bead-id2] --skill {domain} [--output-file path] [--agent-id ID]  # Record dispatch
-python3 .beads/tf.py notify {worker} [bead] --context-pct N [--auto] [--summary "..."]  # Record completion
-python3 .beads/tf.py phase-complete --epic {id} [--build-cmd "cmd"] [--phase-num N]  # Gate + smoke test + summary
-python3 .beads/tf.py worker-close {bead_id} --context-pct N --files f1,f2 --summary "..." [--force]  # Worker validates + closes
+python3 .beads/tf.py notify {worker} [bead] --context-pct N [--auto] [--summary "..."]  # Record completion (flags needs_verification if worker skipped close)
+python3 .beads/tf.py contract-check [--phase N]                        # Verify .beads/contracts.json (must_define, must_consume, must_not_exist)
+python3 .beads/tf.py review-gate --phase N --review-json PATH [--max-medium 2]  # Enforce fresh-context adversarial review against HEAD
+python3 .beads/tf.py sibling-sweep --review-json PATH [--write-file]   # Expand finding sibling_patterns across scope_paths into fix checklist
+python3 .beads/tf.py phase-complete --epic {id} [--build-cmd "cmd"] [--phase-num N] [--skip-review]  # Gate + contracts + mandatory review + smoke test + summary
+python3 .beads/tf.py worker-close {bead_id} --ac-results '[...]' --context-pct N --files f1,f2 --summary "..." [--no-ac] [--allow-markers]  # Worker validates + closes
 ```
-
 Full command reference: [COMMANDS.md](COMMANDS.md).
 
 ## Graph Import Format

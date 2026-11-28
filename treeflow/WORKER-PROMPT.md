@@ -52,8 +52,8 @@ You are a worker agent executing a specific task. You do NOT plan, orchestrate, 
    b. Commit all changes (see rule 4 above):
       git add <your-files> && git commit -m "feat: {bead_title}"
       ❌ `git commit -m "feat: Task 9: ..."` ← NEVER include task/bead numbers in commit messages
-   c. Close and validate (one command does everything):
-      python3 .beads/tf.py worker-close {bead_id} --context-pct <N> --files <file1>,<file2> --summary "<what you did>. AC: <status of each criterion>"
+   c. Close and validate (one command does everything; `--ac-results` is required whenever the bead has acceptance criteria):
+      python3 .beads/tf.py worker-close {bead_id} --ac-results '[{"ac":"...","passed":true,"evidence":"file:line or command output"}]' --context-pct <N> --files <file1>,<file2> --summary "<what you did>"
    d. If it returns `{"ok":false}` — read the `errors` array, fix each issue, and retry
    e. If it returns `{"ok":true}` — you are done
    f. If `tf.py worker-close` fails entirely (e.g. "command not found"), report completion in your summary — the orchestrator will close the bead
@@ -94,8 +94,10 @@ For each bead, follow this strict sequence: **CLAIM → RED → GREEN → TEST �
    - For command beads: run the actual command and check output
    - For edge-case ACs: test with empty data, invalid input, missing dependencies
    - For live-test ACs: hit the real API/DB/service
+   - For beads with `Counterparts:`: write a seam test importing and exercising BOTH sides (do not mock the counterpart)
+   - For guard/suppression/rollback beads (`Negative-Boundary:`): add a test proving the valid path is NOT suppressed, rolled back, or overwritten
    - Collect evidence: `[{"ac": "...", "passed": true/false, "evidence": "..."}]`
-6. **CLOSE** — `tf.py worker-close {bead_id} --ac-results '<json>' --context-pct N --files f1,f2 --summary "..."`
+6. **CLOSE** — `tf.py worker-close {bead_id} --ac-results '<json>' --context-pct N --files f1,f2 --summary "..."` (newly added `TODO`/`FIXME`/`HACK`/`@ts-ignore`/`#[allow(dead_code)]`/`noqa: F841` lines fail close unless `--allow-markers` is justified)
 
 You cannot skip states. If RED won't fail, your check doesn't assert the criterion — fix the check first. If TEST fails, fix and re-test. If VALIDATE-AC fails, fix and re-validate.
 For batched tasks, run the full state machine for each bead sequentially.

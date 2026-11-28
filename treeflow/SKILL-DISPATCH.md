@@ -206,7 +206,7 @@ When a `<task-notification>` arrives:
    - `bead_status` → included automatically, no separate `bd show` needed:
      - `closed` → normal flow
      - `blocked` → worker hit a question: surface to user, wait, SendMessage to resume
-     - `in_progress` + `auto_closed: false` → worker finished without calling `worker-close`. Follow the Worker Failure Recovery steps below
+    - `in_progress` + `auto_closed: false` (`ok: false`, `action: "verify_and_close"`) → worker finished without calling `worker-close` and is now marked `needs_verification`. Inspect git status, run the gate command, and either verify & close explicitly or re-dispatch
 4. **For batched workers** (2-3 beads per worker), `--auto` handles multi-bead dispatch automatically (infers the bead list from registry). Explicit form:
    ```bash
    python3 .beads/tf.py notify {worker-name} --beads "{bead1},{bead2}" --context-pct {N} --files "{files}" --summary "{summary}"
@@ -216,34 +216,25 @@ When a `<task-notification>` arrives:
 6. **Discard the full `<result>` content** — it's now captured in registry and context files
 7. **Ignore transient LSP diagnostics** — during active worker runs, `go.sum` missing entries, `could not import` errors, build-tag exclusion warnings, and `undefined: <symbol>` in partially-written files are almost always transient. Do not act on these until the responsible worker completes.
 8. Check for newly ready beads: `python3 .beads/tf.py ready`
-9. **Architect checkpoint (sequential mode)** — after each worker completes in sequential mode, spawn an architect agent:
-   ```bash
-   python3 .beads/tf.py architect-checkpoint --bead {completed-bead} --pending {pending-bead1},{pending-bead2} --write-file
-   ```
-   The architect:
-   - Has full tool access (reads code, runs smoke tests, checks interfaces)
-   - Verifies coherence between completed work and spec/idea
-   - Refines pending task descriptions via `bd update` (actual signatures, preconditions, anti-patterns)
-   - Creates fix beads via `bd create` if issues need code changes
-   - Returns structured summary: `{status, beads_refined, issues_found, fix_beads_created, notes}`
-   
-   If `fix_beads_created` is non-empty, dispatch fix-up workers before proceeding to the next task.
+9. **Rolling API context & build check (sequential mode)** — `worker-close` and `notify --files` automatically update `.beads/context-{plan}/shipped-apis.md` with newly exported signatures, and `worker-prompt` injects it into subsequent workers so downstream tasks reuse upstream APIs verbatim. Run `tf.py verify --build-cmd "..."` between dispatches. Optionally spawn an `architect-checkpoint` agent after complex architectural beads to refine pending task descriptions.
 
-10. **Phase transition** — if all beads for a phase are done, run the combined gate + smoke test + summary:
+10. **Phase transition (mandatory contract + fresh-context adversarial review)** — when all beads for a phase are done, run:
    ```bash
-   python3 .beads/tf.py phase-complete --epic {epic-id} [--build-cmd "{build}"] [--phase-num {N}] [--review]
+   python3 .beads/tf.py phase-complete --epic {epic-id} [--build-cmd "{build}"] [--phase-num {N}]
    ```
-   - If `pass: false` → wait for `blocking` items to resolve
-   - If `pass: true`:
-     a. **Code review agent** (if `--review` was passed) — spawn a code review agent using the prompt at `review_prompt_file`. The review agent reads the full git diff for the phase and checks: function call/signature mismatches, unhandled error paths, platform-specific issues, null/empty-state bugs. If findings are returned, dispatch fix-up workers.
-     b. **Spec-trace verification (mandatory)** — run the automated spec-trace:
-        ```bash
-        python3 .beads/tf.py spec-trace --spec {spec-path} --phase {N}
-        ```
-        Review the `missing` list. For each missing spec identifier, create a fix task before proceeding.
-     c. Phase summary is already written to `phase-{N}.md` by the command
-     d. Check `build` field: if `"fail"` → dispatch integration worker to fix
-     e. If clean → proceed to next phase
+   - If `action: "fix_contracts"` → `.beads/contracts.json` failed (`must_define`, `must_consume`, or `must_not_exist`); dispatch a fix worker before closing the phase.
+   - If `action: "run_review"` → spawn a **fresh read-only reviewer subagent** (zero worker history) using `review_prompt_file` (which includes `base_sha..HEAD`, diff stat, spec/contracts paths, bead ACs, and `reviewer/SKILL.md` protocol). The reviewer writes `review-phase-{N}.json`.
+   - Validate the review report:
+     ```bash
+     python3 .beads/tf.py review-gate --phase {N} --review-json .beads/context-{plan}/review-phase-{N}.json
+     ```
+   - If `review-gate` fails (`critical`/`high` findings, `medium > max-medium`, `MISSING`/`PARTIAL` requirements, or `reviewed_sha != HEAD`):
+     1. Run `python3 .beads/tf.py sibling-sweep --review-json ... --write-file` to expand any `sibling_pattern` regexes across `scope_paths` into a class-wide fix checklist.
+     2. Dispatch fix worker(s) with the findings + checklist, then re-run the fresh reviewer and `review-gate` on the new `HEAD`.
+   - Once `review-gate` passes, re-run `phase-complete` (use `--skip-review` only for docs/non-code phases):
+     - Also run `python3 .beads/tf.py spec-trace --spec .beads/spec.md --phase {N} --strict` when a spec exists (checks production files separately from tests).
+     - Check `build` field: if `"fail"` → dispatch fix worker before proceeding.
+     - If clean → `phase-{N}.md` is written; proceed to next phase.
 11. Loop back to step 2
 
 ### `close` vs `notify` — When to Use Which
@@ -267,16 +258,14 @@ ready → pick highest priority → write prompt → dispatch → wait → notif
 
 **Key differences from parallel mode:**
 - **One worker at a time** — no wave planning, conflict checking, or stall management needed
-- **The orchestrator IS the architect checkpoint** — run `build && test` between every dispatch
-- **Build verification between dispatches** (build-only by default; add `--live` only when you deliberately want tests, and prefer `-short`):
+- **Verify between every dispatch** — run `tf.py verify --build-cmd "..."` after each worker completes (add `--live` only when deliberately running `-short` tests):
   ```bash
   python3 .beads/tf.py verify --build-cmd "go build ./..."
   # deliberate short test run (note: cloud env vars can make even this run live/costly):
   python3 .beads/tf.py verify --build-cmd "go build ./..." --test-cmd "go test -short ./..." --live
   ```
-- **No phase summary files needed** — each worker sees the latest codebase directly
+- **Rolling APIs stay fresh automatically** — `worker-close` updates `shipped-apis.md` after every bead, and `phase-complete` still runs contract checks, fresh-context review, and `phase-{N}.md` summary generation at phase boundaries
 - **Trivial tasks (version checks, infrastructure verification) should be closed directly** — don't spawn workers for `go version` checks
-
 **When to use sequential:**
 - Codebase with cascading dependencies between tasks in the same phase
 - Fork/adaptation projects where every task builds on prior deletions/renames

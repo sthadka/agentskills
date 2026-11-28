@@ -176,7 +176,11 @@ python3 .beads/tf.py retire {worker}                     # Mark worker retired
 ### Gates & verification
 ```bash
 python3 .beads/tf.py phase-gate {epic-id}                # Check phase complete
-python3 .beads/tf.py phase-complete --epic {id} [--build-cmd "cmd"] [--phase-num N]  # Gate + smoke test + summary (includes worker summaries)
+python3 .beads/tf.py contract-check [--phase N] [--contracts .beads/contracts.json] [--test-glob "..."]  # Hard-fail declarative contracts (must_define, must_consume, must_not_exist)
+python3 .beads/tf.py review-gate --phase N --review-json PATH [--max-medium 2]  # Validate fresh-context review JSON against HEAD (blocks critical/high/missing/partial)
+python3 .beads/tf.py sibling-sweep --review-json PATH [--max-per-pattern 50] [--write-file]  # Expand reviewer sibling_pattern regexes into a class-wide fix checklist
+python3 .beads/tf.py spec-trace --spec PATH [--phase N] [--strict] [--test-glob "..."]  # Trace spec identifiers in prod vs test files (--strict fails on missing/test_only)
+python3 .beads/tf.py phase-complete --epic {id} [--build-cmd "cmd"] [--phase-num N] [--skip-review] [--skip-contracts]  # Gate + contracts + mandatory review + smoke test + summary
 python3 .beads/tf.py smoke-test --build-cmd "cmd" --beads a,b  # Build + wiring check
 python3 .beads/tf.py verify --build-cmd "cmd" [--test-cmd "cmd"] [--live]           # Build-only by default; --test-cmd runs ONLY with --live (guards costly live tests). Log result in registry
 ```
@@ -184,7 +188,7 @@ python3 .beads/tf.py verify --build-cmd "cmd" [--test-cmd "cmd"] [--live]       
 ### Graph & deps
 ```bash
 python3 .beads/tf.py import-graph {file}                                # Import beads-graph.jsonl via bd create --graph
-python3 .beads/tf.py validate-graph [--plan plan.md]                    # Detect suspected sculptor over-linearization (serial chains); cross-check plan [parallel] markers
+python3 .beads/tf.py validate-graph [--plan plan.md] [--max-files 15]     # Detect serial chains, under-linked test beads, and oversized phases (>max-files)
 python3 .beads/tf.py dep {blocker} {blocked} [--remove]                # Add (or --remove) dep idempotently; always emits JSON (bd dep remove does not)
 python3 .beads/tf.py git-cleanup {worker} [--commit]                               # List/commit uncommitted files from a worker's dispatch
 ```
@@ -195,5 +199,5 @@ python3 .beads/tf.py claim {bead_id} [--expected-mins N] # Claim task (with opti
 python3 .beads/tf.py block {bead_id} --question "..." [--context "..."]  # Mark blocked + create question
 python3 .beads/tf.py discover {bead_id} --title "..." [--description "..."]  # Create discovered work
 python3 .beads/tf.py heartbeat {bead_id} [--note "..."]  # Explicit heartbeat for long-running ops
-python3 .beads/tf.py worker-close {bead_id} --context-pct N --files f1,f2 --summary "..." [--force]  # Validate + close (--force skips target file modification check)
+python3 .beads/tf.py worker-close {bead_id} --ac-results '[...]' --context-pct N --files f1,f2 --summary "..." [--worker NAME] [--no-ac] [--allow-markers] [--force]  # Validate commits, diff-only dead-code markers, AC evidence, update shipped-apis.md, and close
 ```
