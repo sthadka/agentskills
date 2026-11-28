@@ -72,11 +72,12 @@ Start with **[router](./router/SKILL.md)** (`/router`) — it maps the skills an
 
 ### The main flow: idea → ship
 
-`/sculptor` → `/beadflow` or `/treeflow` → `/reviewer`
+`/sculptor` → `/specgate` or `/beadflow` or `/treeflow` → `/reviewer`
 
 | Skill | Role | When to use | Invocation |
 |-------|------|-------------|------------|
 | [sculptor](./sculptor/SKILL.md) | Idea → spec + plan + beads graph via annotation cycles (writes only markdown) | Exploring, refining, or formalizing ideas into specs, PRDs, or plans | model |
+| [specgate](./specgate/SKILL.md) | Quality-first direct sequential execution + hard-fail contract CLI (`sg.py`) + targeted per-phase `reviewer` gate | Complex/high-craft features, design systems, cross-cutting refactors targeting 0 Critical/High and 100% spec coverage on first handoff | model |
 | [beadflow](./beadflow/SKILL.md) | Single-agent, bead-by-bead execution, low overhead | Builds that fit in 1-2 context windows (~5-15 tasks) | model |
 | [treeflow](./treeflow/SKILL.md) | Pure orchestrator dispatching named workers (sequential default; parallel opt-in) | Large multi-phase builds (15-50+ tasks) or work too big for one window | model |
 | [reviewer](./reviewer/SKILL.md) | Adversarial code review with tech-stack checklists + report | Audits, spec compliance, production-readiness | model |
@@ -163,6 +164,13 @@ See the [agentskills.io specification](https://agentskills.io/specification) for
 ├── ref/                   # Skill authoring reference docs
 ├── beadflow/              # Task management skill
 │   └── SKILL.md
+├── specgate/              # Quality-first contract-enforced delivery skill
+│   ├── SKILL.md
+│   ├── sg.py              # Zero-dependency Python contract & review gate CLI
+│   ├── MANIFEST-SCHEMA.md
+│   ├── REVIEWER-PROMPT.md
+│   ├── CONTRACT-TEMPLATE.json
+│   └── test_sg.py
 ├── sculptor/              # Idea polishing skill
 │   └── SKILL.md
 ├── treeflow/              # Orchestrated parallel execution skill

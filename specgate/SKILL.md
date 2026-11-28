@@ -1,0 +1,130 @@
+---
+name: specgate
+description: Quality-first, language-agnostic, contract-enforced delivery workflow targeting clean first handoff (0 Critical/High, 100% spec coverage). Combines direct sequential execution for core architecture, single-source markdown-compiled contracts (sg.py), hard-fail mechanical code invariants, targeted per-phase fresh-context reviews using the reviewer skill, and automated class-wide sibling sweeps. Use for complex features, design systems, cross-cutting refactors, and high-craft builds where correctness and zero rework beat raw parallelism.
+---
+
+# SpecGate — Contract-Enforced First-Pass Delivery
+
+**Thesis:** High first-pass quality does not come from prompt exhortations or post-hoc multi-round review loops. It comes from **compiled code invariants + direct sequential architectural ownership + mandatory targeted per-phase reviews powered by the `reviewer` skill** while diffs are still small (`≤ 15` files).
+
+SpecGate is **100% language-agnostic** (Go, TypeScript/React, Python, Rust, Java, etc.) and uses a zero-dependency Python 3.10+ CLI (`sg.py`) whose exit codes hard-block phase closure on any violation.
+
+---
+
+## Core Rules
+
+1. **Implement core architecture directly and sequentially.** In `direct` mode (default), implement one phase at a time in the main session so one context owns both halves of every contract (producer/consumer, parser/renderer, token/layout, emitter/listener).
+2. **Restrict subagents to 3 roles:**
+   - `scout` (read-only): Use before authoring contracts to map files, callers, and edge cases.
+   - `direct` (default): Implement the phase in the main session.
+   - `swarm` (parallel write workers): Do not use `swarm` unless the phase declares a non-empty `mechanical_oracle_cmd` (a compiler or linter rule that fails until every target file is migrated) and workers edit disjoint files. `sg.py` rejects `swarm` without `mechanical_oracle_cmd`.
+3. **Keep one source of truth for contracts.** Author phase contracts inside `plan.md` and compile `.specgate/contracts.json` with `sg.py compile-manifest plan.md`. Do not hand-maintain a separate JSON copy.
+4. **Enable enforcement rules before migrating.** If a spec adds a lint rule, custom check, or strict compiler flag, enable that rule first. Then migrate callers until `strict_gate_cmd` exits `0`.
+5. **Require non-test production consumers.** Every new token, CSS custom property, exported helper, component, or prop MUST be consumed in non-test production code (`must_consume_in_non_test`). Unit tests do not count as consumers. For same-file CSS tokens, set `min_files: 1` with `consume_pattern` (e.g. `var\\(--tok\\)`) or `min_occurrences: 2`.
+6. **Gate reviews on objective counts only.** `accept-review` passes ONLY if `critical == 0`, `high == 0`, `medium <= max_medium`, `untraced == 0`, `non_pass == 0`, and `reviewed_sha == HEAD`. Do not gate on float scores.
+7. **Run the `reviewer` skill per phase in targeted diff mode.** Every phase spawns a fresh, read-only reviewer instructed to apply `reviewer/SKILL.md` + `reviewer/CHECKLIST-CATALOG.md` strictly to `git diff <start_sha>..HEAD` plus declared `counterpart_files` and `negative_boundaries`.
+8. **Do not close on unreviewed edits.** `sg.py` pins `checked_sha` and `reviewed_sha` to `git rev-parse HEAD`. If you commit any change after review, re-run `check-phase`, `review-packet`, and `accept-review` before `close-phase`.
+9. **Fix bug classes, not single lines.** If `accept-review` fails, audit every `file:line` in `sibling-sweep-<phase-id>.json` and fix the full class in one pass.
+
+---
+
+## Workflow (6-Step Phase Loop)
+
+```mermaid
+flowchart TD
+    A["0. Discover (scout) & Author Plan<br/>sg.py compile-manifest plan.md"] --> B["1. sg.py init & sg.py start-phase P"]
+    B --> C["2. Implement Phase P (direct / oracle-backed swarm)<br/>Commit clean changes"]
+    C --> D["3. sg.py check-phase P<br/>Hard-fail mechanical code invariants"]
+    D -->|exit 1| C
+    D -->|exit 0| E["4. sg.py review-packet P<br/>Fresh read-only reviewer skill (phase diff + counterparts ONLY)"]
+    E --> F["5. sg.py accept-review P review-P.json<br/>0 Crit/High, <=max_med Med, 100% PASS, SHA==HEAD"]
+    F -->|exit 1 + sibling-sweep| C
+    F -->|exit 0| G["6. sg.py close-phase P<br/>Unlock next phase"]
+```
+
+### Step 0: Scout & Compile Contract Manifest
+1. Read the spec/plan completely. If the codebase is unfamiliar, run parallel read-only `scout` agents to map files and callers first.
+2. Split the plan into sequential phases targeting `<= 15` modified production files per phase.
+3. Write each requirement in `plan.md` using **5 unambiguous contract rules**:
+   - **Condition first, then action:** `"If PR switches while mutation is in flight, ignore the late response."`
+   - **One behavior per sentence, active voice:** avoid compound clauses that hide sub-requirements.
+   - **Exact terms only:** use verbatim symbol, file, and domain names; do not swap synonyms (`phase`, `requirement`, `counterpart`).
+   - **Observable criteria only:** never write `"cleanly"`, `"properly"`, `"appropriately"`, `"ideally"`, or `"robust"`.
+   - **Explicit `Do not ...` negative boundaries:** state what must NOT trigger, suppress, overwrite, or roll back.
+4. Compile and validate the contract manifest before writing code:
+   ```bash
+   python3 <skill-dir>/sg.py compile-manifest plan.md --out .specgate/contracts.json
+   ```
+   *(If you already have a standalone JSON manifest, run `sg.py validate-manifest <path>` instead.)*
+
+### Step 1: Initialize & Start Phase
+```bash
+python3 <skill-dir>/sg.py init <plan-name> \
+  --manifest .specgate/contracts.json \
+  --spec <path-to-spec.md> \
+  --invariants <path-to-invariants.md> \
+  --max-medium 2 --max-fix-cycles 2
+
+python3 .specgate/sg.py start-phase <phase-id>
+```
+**Crash/compaction resume:** `.specgate/<plan-name>/state.json` persists `start_sha`, `checked_sha`, `reviewed_sha`, `end_sha`, and `fix_cycles` on disk. After any crash or compaction, run `python3 .specgate/sg.py status` to resume deterministically from the exact step — no Beads required (though you may optionally mirror one bead per phase if your repo tracks issues in `bd`).
+
+### Step 2: Implement the Phase
+- **If `execution_mode: "direct"`:** Implement directly in the main session. Read both halves of every contract before editing. Write real seam + negative-boundary tests (never isolated mocks or static-markup-only tests for interactive flows).
+- **If `execution_mode: "swarm"`:** First land and enable `mechanical_oracle_cmd`, verify it flags every target file, then dispatch parallel workers on strictly disjoint files until the oracle exits `0`.
+- Commit the phase cleanly before requesting review.
+
+### Step 3: Run Hard-Fail Mechanical Gate
+```bash
+python3 .specgate/sg.py check-phase <phase-id>
+```
+`check-phase` exits `1` on ANY deterministic code invariant failure:
+1. `strict_gate_cmd` (strict typecheck + full linter + build + tests)
+2. `mechanical_oracle_cmd` (if configured)
+3. `must_define` (declared symbols/tokens exist in non-test source)
+4. `must_consume_in_non_test` (non-test production consumers meeting `min_files` and `min_occurrences` / `consume_pattern`)
+5. `must_not_exist` (0 matches for banned APIs, legacy shims, or raw elements)
+6. Per-requirement `verify_cmd` (if configured)
+7. Newly added dead-code markers in diff lines (`TODO`/`FIXME`/`@ts-ignore`/`#[allow(dead_code)]`) and optional `live_smoke_cmd`
+
+Exceeding `max_files` emits a **warning** (not a hard block) that is forwarded into `review-packet` to trigger elevated reviewer scrutiny.
+
+### Step 4: Targeted Fresh-Context Review (Powered by `reviewer` Skill)
+```bash
+python3 .specgate/sg.py review-packet <phase-id>
+```
+Spawn a **fresh, read-only reviewer subagent** with zero implementation history, pointing it at `.specgate/<plan>/review-packet-<phase-id>.md`. The packet instructs the reviewer to:
+- Load **`reviewer/SKILL.md` + `reviewer/CHECKLIST-CATALOG.md`** and select only the stack modules relevant to this phase's diff.
+- Inspect `git diff <start_sha>..HEAD` + every declared `counterpart_files` (targeted to the phase — never a slow whole-repo audit).
+- Audit real test assertions against every declared `counterparts` seam and `negative_boundaries` item.
+- Write the strict JSON report to `expected_review_json` (including `sibling_pattern` + `scope_paths` for every finding).
+
+| Harness | How to spawn fresh read-only reviewer |
+|---|---|
+| **omp** | `task` tool with `agent: "reviewer"`, task = `"Read <packet_file>, apply skill://reviewer in targeted phase-diff mode, and write the JSON report to <expected_review_json>."` |
+| **Claude Code** | `Agent` tool (fresh context, read-only on source), task = same instruction |
+
+### Step 5: Enforce Review Gate & Class-Wide Sibling Sweep
+```bash
+python3 .specgate/sg.py accept-review <phase-id> .specgate/<plan>/review-<phase-id>.json
+```
+- **Exit `0`:** `0` Critical, `0` High, `<= max_medium` Medium, `100%` requirements `PASS`, and `reviewed_sha == HEAD`. Proceed to Step 6.
+- **Exit `1`:** Prints failure reasons AND automatically runs **`sibling_sweep`** for every finding's `sibling_pattern` (saved to `sibling-sweep-<phase-id>.json`). Audit every sibling `file:line`, fix the full bug class, add seam + negative-boundary tests, commit, and return to Step 3. If `escalate_to_user: true` (`fix_cycles > max_fix_cycles`), stop and present the remaining findings to the user.
+
+### Step 6: Close Phase & Advance
+```bash
+python3 .specgate/sg.py close-phase <phase-id>
+python3 .specgate/sg.py status
+```
+`close-phase` enforces `checked_sha == reviewed_sha == HEAD` and a clean git tree, marks the phase `closed`, and unlocks `next_phase`.
+
+---
+
+## Companion Files
+
+| File | Purpose |
+|---|---|
+| [sg.py](sg.py) | Zero-dependency Python 3.10+ contract compiler & phase gate CLI |
+| [MANIFEST-SCHEMA.md](MANIFEST-SCHEMA.md) | Markdown plan syntax + JSON contract schema + language examples |
+| [REVIEWER-PROMPT.md](REVIEWER-PROMPT.md) | Targeted phase-diff overlay on top of `reviewer/SKILL.md` + `CHECKLIST-CATALOG.md` |
+| [CONTRACT-TEMPLATE.json](CONTRACT-TEMPLATE.json) | Starter contract JSON (when not compiling from `plan.md`) |

@@ -1,0 +1,69 @@
+{
+  "name": "example-plan",
+  "test_globs": [
+    "*_test.*",
+    "*.test.*",
+    "*.spec.*",
+    "test_*.*",
+    "*/test/*",
+    "*/tests/*",
+    "*/__tests__/*"
+  ],
+  "phases": [
+    {
+      "id": "phase-1-core",
+      "title": "Core contracts, primitives, and primary consumers",
+      "execution_mode": "direct",
+      "max_files": 15,
+      "strict_gate_cmd": "echo 'replace with: strict typecheck && lint && build && unit tests'",
+      "live_smoke_cmd": "",
+      "requirements": [
+        {
+          "id": "REQ-01",
+          "summary": "Describe the observable end-to-end behavior from the spec",
+          "must_define": [
+            "PrimaryExportedSymbol"
+          ],
+          "must_consume_in_non_test": [
+            {
+              "symbol": "PrimaryExportedSymbol",
+              "min_files": 2
+            }
+          ],
+          "must_not_exist": [
+            {
+              "pattern": "LegacyDeprecatedShim",
+              "reason": "Clean cutover — remove old shim"
+            }
+          ],
+          "counterpart_files": [],
+          "counterparts": [
+            "Producer and consumer share exact contract and are exercised together in tests"
+          ],
+          "negative_boundaries": [
+            "Unrelated sibling states or passive overlays are NOT suppressed or overwritten"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "phase-2-migration",
+      "title": "Optional mechanical bulk migration guarded by compiler/linter oracle",
+      "execution_mode": "swarm",
+      "max_files": 40,
+      "mechanical_oracle_cmd": "echo 'replace with: lint/type rule that fails until all files are migrated'",
+      "strict_gate_cmd": "echo 'replace with: full strict check'",
+      "requirements": [
+        {
+          "id": "REQ-02",
+          "summary": "Migrate all callers onto PrimaryExportedSymbol enforced by lint oracle",
+          "must_not_exist": [
+            {
+              "pattern": "RawUnmigratedPattern"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
