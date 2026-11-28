@@ -91,12 +91,12 @@ For every function/API/type that crosses a task boundary, add a row to this tabl
   - AC: `add_subscription` succeeds when channel exists; returns typed error when channel missing
 ```
 
-## Handoff to BeadFlow
+## Handoff to BeadFlow / TreeFlow
 
-This plan can be imported directly into beadflow for execution tracking:
+Export the beads graph and companion artifacts (`spec.md`, `glossary.md`, `invariants.md`, `decision-tree.md`):
 
+```bash
+python3 sculptor.py export-beads {idea-name}/
 ```
-/beadflow import sculptor {idea-name}/
-```
 
-BeadFlow reads the plan (plus spec, idea, and appendix files for context) and converts it into Beads issues automatically — no manual reformatting needed. See `beadflow/SCULPTOR-IMPORT.md` for the conversion mapping.
+Then import `.beads/beads-graph.jsonl` with `/beadflow` (5–15 tasks) or `/treeflow` (larger multi-phase builds).

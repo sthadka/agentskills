@@ -8,13 +8,13 @@ Both skills use Beads (`bd`) for issue tracking and both support parallel execut
 |--|---------|----------|
 | **Who writes code** | Main agent + sub-agents for `[parallel]` | Named workers only, orchestrator never touches code |
 | **State management** | Beads only (bd is the state) | Beads + `registry.json` + `tf.py` |
-| **Quality gates** | `bf.py close` (validation), `bf.py smoke-test` | `tf.py worker-close` (validation), `tf.py phase-gate`, `tf.py phase-complete` |
-| **Context strategy** | Main agent accumulates, recovers via `bd ready` | Layered files — workers get only what they need |
-| **Worker lifecycle** | Ephemeral sub-agents, no reuse | Named, reusable via SendMessage, domain-specialized |
-| **Phase transitions** | `bf.py smoke-test` between phases | `tf.py phase-complete` + spec-trace verification |
-| **Context pressure** | Grows over time (mitigated by compaction) | Orchestrator stays lean, workers are disposable |
-| **Overhead** | Low — `bf.py` is ~400 lines, no registry | Higher — `tf.py` is ~2700 lines, registry, context files, worker prompts |
-| **Recovery** | `bd ready` + `bd list --status=in_progress` | `tf.py status` + `tf.py recover` + `tf.py registry` |
+| **Quality gates** | `bf.py close` (validation + `--ac-results`), `bf.py validate-graph`, `bf.py smoke-test` (+ `--spec`) | `tf.py worker-close` (validation), `tf.py phase-gate`, `tf.py phase-complete` |
+| **Context strategy** | Main agent accumulates, recovers via `bf.py ready` + `.beads/RESUME.md` | Layered files — workers get only what they need |
+| **Worker lifecycle** | Ephemeral sub-agents (edit/test only, main agent commits), no reuse | Named, reusable via SendMessage, domain-specialized |
+| **Phase transitions** | `bf.py smoke-test --build-cmd --spec` between phases | `tf.py phase-complete` + `tf.py spec-trace` |
+| **Context pressure** | Grows over time (mitigated by compaction + `RESUME.md`) | Orchestrator stays lean, workers are disposable |
+| **Overhead** | Low — `bf.py` is ~880 lines, stateless (no registry) | Higher — `tf.py` is ~3500 lines, registry, context files, worker prompts |
+| **Recovery** | `bf.py ready` + `bd list --status=in_progress` + `.beads/RESUME.md` | `tf.py status` + `tf.py recover` + `tf.py registry` |
 | **Cost** | 1 agent + ephemeral sub-agents | 1 orchestrator + N named workers |
 
 ## Decision Flowchart
