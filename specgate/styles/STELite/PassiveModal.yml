@@ -1,0 +1,7 @@
+extends: existence
+message: "Passive requirement '%s' hides the actor; rewrite in active voice naming the component or command."
+level: warning
+ignorecase: true
+nonword: true
+tokens:
+  - '\b(?:must|should|shall|will|can|may)\s+(?:not\s+)?be\s+[a-z]{3,}(?:ed|en)\b'

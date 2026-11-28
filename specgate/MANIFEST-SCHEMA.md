@@ -74,17 +74,20 @@ Embed a fenced ```` ```specgate ```` JSON block anywhere in `plan.md`; `compile-
 
 ---
 
-## Writing Unambiguous Requirements (5 Contract Rules)
+## Writing Unambiguous Requirements (STE-lite + RFC 2119)
 
-Apply these 5 rules to `summary`, `counterparts`, and `negative_boundaries` so implementers and reviewers cannot rationalize around vague prose:
+Apply these rules to `summary`, `counterparts`, and `negative_boundaries` (and run `sg.py lint-plan plan.md` when `vale` is on `PATH`):
 
-1. **Condition first, then action:** `"If PR A's request settles after switching to PR B, discard the response."`
-2. **One action per sentence (active voice):** Split compound behaviors into separate sentences or requirements.
-3. **Verbatim terms (no synonyms):** Reuse exact identifiers (`prId`, `GfmReadOnly`, `--row-height-list`) and consistent glossary nouns.
-4. **Ban vague adjectives/modals:** Never write `"cleanly"`, `"properly"`, `"appropriately"`, `"ideally"`, or `"robust"`. State the observable result.
-5. **Explicit `Do not ...` boundaries:** State what must NOT be suppressed, overwritten, or rolled back.
+1. **RFC 2119 normative scale:**
+   - **`MUST` / `MUST NOT`**: Hard contract invariant — any violation is a `high` or `critical` review blocker.
+   - **`SHOULD` / `SHOULD NOT`**: Strong default — deviate only with an explicit documented rationale.
+   - **`MAY`**: Truly optional — never blocks review if omitted.
+2. **Condition first, then action:** `"If PR A's request settles after switching to PR B, discard the response."`
+3. **One action per sentence (active voice, `<= 35` words):** Split compound behaviors into separate sentences or requirements.
+4. **Verbatim terms (no synonyms):** Reuse exact identifiers (`prId`, `GfmReadOnly`, `--row-height-list`) and consistent glossary nouns.
+5. **Ban vague adjectives/modals:** Never write `"cleanly"`, `"properly"`, `"appropriately"`, `"ideally"`, `"seamlessly"`, `"gracefully"`, `"robust"`, `"TBD"`, or `"TODO"`. State the observable result.
 
-| Weak (Ambiguous) | Strong (Unambiguous) |
+| Weak (Ambiguous) | Strong (STE-lite + RFC 2119) |
 |---|---|
-| *"Support interactive `<details>` checkboxes cleanly."* | *"Render checkboxes inside `<details>` with the shared `taskCounter`. Toggle that exact Markdown line on click. Do not toggle checkboxes inside fenced code blocks."* |
-| *"Handle concurrent project attach errors properly."* | *"If Project A fails while Project B is pending or attached, roll back only Project A's `tmpItemId`. Do not remove Project B."* |
+| *"Support interactive `<details>` checkboxes cleanly."* | *"GfmReadOnly MUST render checkboxes inside `<details>` with the shared `taskCounter`. Clicking any checkbox MUST toggle that exact Markdown line. `toggleMarkdownTaskAtIndex` MUST NOT modify checkboxes inside fenced code blocks."* |
+| *"Handle concurrent project attach errors properly."* | *"If Project A fails while Project B is pending or attached, `handleAttachProject` MUST roll back only Project A's `tmpItemId` and MUST NOT remove Project B."* |

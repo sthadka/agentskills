@@ -1,0 +1,6 @@
+extends: occurrence
+message: "Sentence exceeds 35 words; split compound requirements into one behavior per sentence."
+level: warning
+scope: sentence
+max: 35
+token: '\b\w+\b'

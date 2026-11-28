@@ -1,0 +1,10 @@
+extends: existence
+message: "Use explicit RFC 2119 MUST / MUST NOT (blocker) or SHOULD (default) instead of '%s'."
+level: suggestion
+ignorecase: true
+tokens:
+  - '\bshall(?:\s+not)?\b'
+  - '\bneeds?\s+to\b'
+  - '\bhas\s+to\b'
+  - '\bhave\s+to\b'
+  - '\bought\s+to\b'

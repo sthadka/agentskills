@@ -7,9 +7,10 @@ Run: python3 -m pytest specgate/test_sg.py -v
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 from pathlib import Path
-
 import pytest
 
 SG_PY = Path(__file__).parent / "sg.py"
@@ -26,12 +27,13 @@ def _git(repo: Path, *args: str) -> str:
     return r.stdout.strip()
 
 
-def sg(repo: Path, args: list[str]) -> tuple[int, dict]:
+def sg(repo: Path, args: list[str], env: dict[str, str] | None = None) -> tuple[int, dict]:
     r = subprocess.run(
         ["python3", str(SG_PY), *args],
         cwd=repo,
         capture_output=True,
         text=True,
+        env=env,
     )
     stdout = r.stdout.strip()
     try:
@@ -398,3 +400,75 @@ class TestReviewGateAndPhaseLifecycle:
         assert code == 0
         assert closed["next_phase"] == "phase-2"
         assert sg(repo, ["start-phase", "phase-2"])[0] == 0
+
+
+class TestValePlanLint:
+    def test_lint_plan_skips_gracefully_when_vale_not_on_path(self, repo: Path):
+        plan = repo / "plan.md"
+        plan.write_text("# Plan\n\nHandle errors cleanly and TBD.\n")
+        # Provide a PATH containing python3 + git (e.g. /usr/bin) without /opt/homebrew/bin/vale
+        minimal_env = {**os.environ, "PATH": "/usr/bin:/bin"}
+        if shutil.which("vale", path="/usr/bin:/bin"):
+            pytest.skip("vale installed in /usr/bin or /bin")
+        code, out = sg(repo, ["lint-plan", "plan.md"], env=minimal_env)
+        assert code == 0
+        assert out["ok"] is True
+        assert out["skipped"] is True
+
+    @pytest.mark.skipif(shutil.which("vale") is None, reason="vale not installed on PATH")
+    def test_lint_plan_and_compile_manifest_with_real_vale_stelite(self, repo: Path):
+        plan = repo / "plan.md"
+        plan.write_text(
+            "# Vague Plan\n\n"
+            "## Phase p1: Core\n"
+            "- Mode: direct\n"
+            "- Gate: `true`\n\n"
+            "### REQ-1: Handle errors cleanly and properly\n"
+            "- Input must be validated before saving.\n"
+            "- The service should probably retry.\n"
+            "- It updates the row when the state is cached and closed.\n"
+            "- The handler needs to emit an event.\n"
+            "- This sentence intentionally exceeds thirty five distinct English words by adding extra prose clauses so that the bundled Vale occurrence check confirms compound requirements hiding multiple behaviors inside a single rambling paragraph trigger a warning during Step zero planning.\n"
+            "\n```ts\n// TODO: cleanly inside code fence must be ignored\n```\n"
+        )
+        code, out = sg(repo, ["lint-plan", "plan.md"])
+        assert code == 1
+        assert out["skipped"] is False
+        checks_fired = {a["check"] for a in out["alerts"]}
+        assert "STELite.WeaselWords" in checks_fired
+        assert "STELite.PassiveModal" in checks_fired
+        assert "STELite.HedgingModals" in checks_fired
+        assert "STELite.DanglingLeadPronoun" in checks_fired
+        assert "STELite.NormativeVerb" in checks_fired
+        assert "STELite.LongSentence" in checks_fired
+        # Code fence TODO/cleanly must NOT trigger
+        assert not any(a["match"] == "TODO" for a in out["alerts"])
+        # State descriptions ("is cached", "closed") must NOT trigger PassiveModal
+        assert not any("cached" in a["match"] or "closed" in a["match"] for a in out["alerts"])
+
+        # compile-manifest rejects the vague plan by default, allows --no-vale override
+        code_c, out_c = sg(repo, ["compile-manifest", "plan.md"])
+        assert code_c == 1
+        assert out_c["plan_lint"]["counts"]["error"] >= 2
+        assert sg(repo, ["compile-manifest", "plan.md", "--no-vale"])[0] == 0
+
+        # Rewriting with crisp STE-lite + RFC 2119 passes lint-plan (0 errors, 0 warnings) & compile-manifest
+        plan.write_text(
+            "# Crisp Plan\n\n"
+            "## Phase p1: Core\n"
+            "- Mode: direct\n"
+            "- Gate: `true`\n\n"
+            "### REQ-1: Validator MUST reject empty input with exit code 1\n"
+            "- `Validator` MUST validate input before saving.\n"
+            "- `RetryPolicy` SHOULD retry transient 503 responses up to 3 times.\n"
+            "- `Cache` MAY emit a debug metric.\n"
+        )
+        code_clean, out_clean = sg(repo, ["lint-plan", "plan.md", "--strict"])
+        assert code_clean == 0
+        assert out_clean["counts"] == {"error": 0, "warning": 0, "suggestion": 0}
+        assert sg(repo, ["compile-manifest", "plan.md"])[0] == 0
+
+        # init copies vale.ini and styles/ into .specgate/
+        assert sg(repo, ["init", "demo", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert (repo / ".specgate" / "vale.ini").exists()
+        assert (repo / ".specgate" / "styles" / "STELite" / "WeaselWords.yml").exists()

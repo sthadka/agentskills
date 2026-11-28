@@ -1,0 +1,8 @@
+extends: existence
+message: "Ambiguous leading pronoun '%s'; name the specific component, file, or state."
+level: suggestion
+scope: sentence
+ignorecase: false
+nonword: true
+tokens:
+  - '^(?:This|It|That|They)\s+(?:is|are|was|were|must|should|will|can|handles?|updates?|fixes?|does|allows?)\b'

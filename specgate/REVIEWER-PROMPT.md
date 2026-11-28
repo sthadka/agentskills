@@ -41,12 +41,12 @@ Pass/fail is determined **strictly by discrete counts** — never by uncalibrate
 
 ---
 
-## Severity Definitions
+## Severity Definitions (Aligned with RFC 2119)
 
 | Severity | Definition | Blocks Phase? |
 |---|---|---|
 | `critical` | Data loss, security vulnerability, crash, broken primary flow, or core regression | **YES** |
-| `high` | Spec deviation (`PARTIAL`/`MISSING` requirement), race condition, cross-entity corruption, or producer↔consumer seam mismatch | **YES** |
-| `medium` | Edge-case bug, concurrent rollback flaw, missing sibling guard, or weak/isolated test masking real behavior | **YES if count > `max_medium`** |
-| `low` | Minor polish / edge case | No |
+| `high` | Violation of a spec `MUST` / `MUST NOT` (`PARTIAL`/`MISSING` requirement), race condition, cross-entity corruption, or producer↔consumer seam mismatch | **YES** |
+| `medium` | Unjustified deviation from a `SHOULD` / `SHOULD NOT`, edge-case bug, concurrent rollback flaw, missing sibling guard, or weak/isolated test masking real behavior | **YES if count > `max_medium`** |
+| `low` | Minor polish / edge case (omitting an RFC 2119 `MAY` item is never `high`/`medium`) | No |
 | `info` | Observation / non-blocking note | No |

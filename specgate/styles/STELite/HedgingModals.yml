@@ -1,0 +1,14 @@
+extends: existence
+message: "Avoid hedging phrase '%s'; use RFC 2119 MUST, SHOULD, or MAY."
+level: warning
+ignorecase: true
+tokens:
+  - should probably
+  - might want to
+  - could potentially
+  - try to
+  - if possible
+  - when appropriate
+  - as appropriate
+  - where applicable
+  - as applicable

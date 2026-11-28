@@ -1,0 +1,19 @@
+extends: existence
+message: "Replace vague/unfinished term '%s' with an observable, testable criterion."
+level: error
+ignorecase: true
+tokens:
+  - cleanly
+  - properly
+  - appropriately
+  - ideally
+  - seamlessly
+  - gracefully
+  - robust
+  - as needed
+  - handle accordingly
+  - and/or
+  - TBD
+  - TODO
+  - FIXME
+  - '\betc\.'

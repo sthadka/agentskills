@@ -555,6 +555,95 @@ def _get_phase(manifest: dict[str, Any], phase_id: str) -> tuple[int, dict[str, 
 # ── Commands ────────────────────────────────────────────────────
 
 
+def _run_vale_plan_lint(
+    plan_path: Path,
+    config_path: Path | None = None,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Run bundled STELite Vale prose linter if `vale` is on PATH; skip gracefully otherwise."""
+    vale_bin = shutil.which("vale")
+    if not vale_bin:
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "vale not found on PATH",
+            "counts": {"error": 0, "warning": 0, "suggestion": 0},
+            "alerts": [],
+        }
+
+    cfg = config_path if config_path else (Path(__file__).resolve().parent / "vale.ini")
+    if not cfg.exists():
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": f"vale config not found at {cfg}",
+            "counts": {"error": 0, "warning": 0, "suggestion": 0},
+            "alerts": [],
+        }
+
+    r = subprocess.run(
+        [vale_bin, "--no-global", f"--config={cfg}", "--output=JSON", str(plan_path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    raw_out = r.stdout.strip()
+    try:
+        parsed = json.loads(raw_out) if raw_out else {}
+    except json.JSONDecodeError:
+        return {
+            "ok": False,
+            "skipped": False,
+            "error": f"vale returned non-JSON output (exit {r.returncode}): {(r.stderr or raw_out)[:200]}",
+            "counts": {"error": 1, "warning": 0, "suggestion": 0},
+            "alerts": [],
+        }
+
+    counts = {"error": 0, "warning": 0, "suggestion": 0}
+    alerts: list[dict[str, Any]] = []
+    for _, items in parsed.items():
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            sev = str(item.get("Severity", "suggestion")).lower()
+            if sev in counts:
+                counts[sev] += 1
+            span = item.get("Span") or [0, 0]
+            alerts.append({
+                "line": item.get("Line", 0),
+                "col": span[0] if isinstance(span, list) and span else 0,
+                "severity": sev,
+                "check": item.get("Check", ""),
+                "match": item.get("Match", ""),
+                "message": item.get("Message", ""),
+            })
+
+    alerts.sort(key=lambda a: (a["line"], a["col"]))
+    passed = counts["error"] == 0 and (not strict or counts["warning"] == 0)
+    return {
+        "ok": passed,
+        "skipped": False,
+        "config": str(cfg),
+        "counts": counts,
+        "alerts": alerts,
+    }
+
+
+def cmd_lint_plan(args: argparse.Namespace) -> None:
+    root = _repo_root()
+    src = Path(args.plan_md)
+    if not src.is_absolute():
+        src = root / src
+    if not src.exists():
+        _fail(f"Plan markdown not found: {src}", exit_code=2)
+    cfg = Path(args.config) if args.config else None
+    if cfg and not cfg.is_absolute():
+        cfg = root / cfg
+    res = _run_vale_plan_lint(src, config_path=cfg, strict=bool(args.strict))
+    res["plan"] = os.path.relpath(src.resolve(), root)
+    _out(res, exit_code=0 if res["ok"] else 1)
+
+
 def cmd_compile_manifest(args: argparse.Namespace) -> None:
     root = _repo_root()
     src = Path(args.plan_md)
@@ -567,10 +656,19 @@ def cmd_compile_manifest(args: argparse.Namespace) -> None:
         manifest = compile_markdown_plan(src.read_text(), default_name=src.stem)
     except json.JSONDecodeError as e:
         _fail(f"Embedded ```specgate block invalid JSON: {e}", exit_code=2)
+    plan_lint = (
+        {"ok": True, "skipped": True, "reason": "--no-vale specified", "counts": {"error": 0, "warning": 0, "suggestion": 0}, "alerts": []}
+        if getattr(args, "no_vale", False)
+        else _run_vale_plan_lint(src)
+    )
 
     errors, warnings = validate_manifest_data(manifest)
+    if not plan_lint["ok"]:
+        errors.append(
+            f"Vale STELite reported {plan_lint['counts']['error']} error(s) in {src.name}; clarify vague/unfinished plan wording before compiling (or pass --no-vale)."
+        )
     if errors:
-        _out({"ok": False, "source": str(src), "errors": errors, "warnings": warnings}, exit_code=1)
+        _out({"ok": False, "source": str(src), "errors": errors, "warnings": warnings, "plan_lint": plan_lint}, exit_code=1)
 
     out_path = Path(args.out) if args.out else (_specgate_root(root) / "contracts.json")
     if not out_path.is_absolute():
@@ -585,8 +683,8 @@ def cmd_compile_manifest(args: argparse.Namespace) -> None:
         "phases": len(manifest["phases"]),
         "requirements": sum(len(p["requirements"]) for p in manifest["phases"]),
         "warnings": warnings,
+        "plan_lint": plan_lint,
     })
-
 
 def cmd_validate_manifest(args: argparse.Namespace) -> None:
     root = _repo_root()
@@ -636,12 +734,20 @@ def cmd_init(args: argparse.Namespace) -> None:
             ip = root / ip
         invariants_rel = os.path.relpath(ip.resolve(), root)
 
-    # Copy sg.py into .specgate/sg.py so commands resolve identically anywhere
+    # Copy sg.py (and bundled vale.ini + styles/ if present) into .specgate/
     local_sg = sg_dir / "sg.py"
     src_sg = Path(__file__).resolve()
     if src_sg != local_sg.resolve():
         shutil.copy2(src_sg, local_sg)
-
+        src_vale = src_sg.parent / "vale.ini"
+        if src_vale.exists():
+            shutil.copy2(src_vale, sg_dir / "vale.ini")
+        src_styles = src_sg.parent / "styles"
+        if src_styles.is_dir():
+            dst_styles = sg_dir / "styles"
+            if dst_styles.exists():
+                shutil.rmtree(dst_styles)
+            shutil.copytree(src_styles, dst_styles)
     base_sha = _head_sha(root)
     phase_states = {
         ph["id"]: {
@@ -1380,10 +1486,15 @@ def main() -> None:
     p = argparse.ArgumentParser(prog="sg.py", description="SpecGate deterministic contract & review gate CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    s = sub.add_parser("lint-plan", help="Lint a markdown plan with bundled STELite Vale rules (skips cleanly if vale is not on PATH)")
+    s.add_argument("plan_md")
+    s.add_argument("--config", default="", help="Override vale.ini path (default: bundled specgate/vale.ini)")
+    s.add_argument("--strict", action="store_true", help="Fail on warnings in addition to errors")
+
     s = sub.add_parser("compile-manifest", help="Compile a markdown plan/spec into a validated contracts.json")
     s.add_argument("plan_md")
     s.add_argument("--out", default="", help="Output JSON path (default: .specgate/contracts.json)")
-
+    s.add_argument("--no-vale", action="store_true", dest="no_vale", help="Skip optional bundled Vale plan lint")
     s = sub.add_parser("validate-manifest", help="Validate a contract manifest JSON file")
     s.add_argument("manifest")
 
@@ -1423,6 +1534,7 @@ def main() -> None:
 
     args = p.parse_args()
     dispatch = {
+        "lint-plan": cmd_lint_plan,
         "compile-manifest": cmd_compile_manifest,
         "validate-manifest": cmd_validate_manifest,
         "init": cmd_init,

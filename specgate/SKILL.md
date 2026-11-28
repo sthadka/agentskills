@@ -42,21 +42,28 @@ flowchart TD
     F -->|exit 0| G["6. sg.py close-phase P<br/>Unlock next phase"]
 ```
 
-### Step 0: Scout & Compile Contract Manifest
+### Step 0: Scout, Clarify Plan (Optional Vale STELite), & Compile Contracts
 1. Read the spec/plan completely. If the codebase is unfamiliar, run parallel read-only `scout` agents to map files and callers first.
 2. Split the plan into sequential phases targeting `<= 15` modified production files per phase.
-3. Write each requirement in `plan.md` using **5 unambiguous contract rules**:
-   - **Condition first, then action:** `"If PR switches while mutation is in flight, ignore the late response."`
-   - **One behavior per sentence, active voice:** avoid compound clauses that hide sub-requirements.
-   - **Exact terms only:** use verbatim symbol, file, and domain names; do not swap synonyms (`phase`, `requirement`, `counterpart`).
-   - **Observable criteria only:** never write `"cleanly"`, `"properly"`, `"appropriately"`, `"ideally"`, or `"robust"`.
-   - **Explicit `Do not ...` negative boundaries:** state what must NOT trigger, suppress, overwrite, or roll back.
-4. Compile and validate the contract manifest before writing code:
+3. Rewrite ambiguous requirements in `plan.md` using **STE-lite + RFC 2119 normative keywords** BEFORE writing code:
+   - **RFC 2119 severity scale:**
+     - `MUST` / `MUST NOT` = hard contract blocker (violation fails review).
+     - `SHOULD` / `SHOULD NOT` = default requirement (deviate only with documented reason).
+     - `MAY` = optional (omission never fails review).
+   - **Condition first, then action:** `"If PR switches while mutation is in flight, discard the late response."`
+   - **One behavior per sentence, active voice:** split compound sentences exceeding 35 words.
+   - **Exact terms only:** use verbatim symbol, file, and domain names; do not swap synonyms.
+   - **Observable criteria only:** never write `"cleanly"`, `"properly"`, `"appropriately"`, `"ideally"`, `"seamlessly"`, `"gracefully"`, `"robust"`, `"etc."`, `"TBD"`, or `"TODO"`.
+4. If `vale` is on `PATH`, run the bundled offline `STELite` linter (no `Packages =`, no `vale sync`; skips cleanly if `vale` is absent):
+   ```bash
+   python3 <skill-dir>/sg.py lint-plan plan.md
+   ```
+   Fix all `error` alerts (and review `warning`/`suggestion` alerts on requirement lines) before compiling.
+5. Compile and validate the contract manifest before writing code (`compile-manifest` also runs bundled Vale automatically unless `--no-vale` is passed):
    ```bash
    python3 <skill-dir>/sg.py compile-manifest plan.md --out .specgate/contracts.json
    ```
    *(If you already have a standalone JSON manifest, run `sg.py validate-manifest <path>` instead.)*
-
 ### Step 1: Initialize & Start Phase
 ```bash
 python3 <skill-dir>/sg.py init <plan-name> \
@@ -128,3 +135,4 @@ python3 .specgate/sg.py status
 | [MANIFEST-SCHEMA.md](MANIFEST-SCHEMA.md) | Markdown plan syntax + JSON contract schema + language examples |
 | [REVIEWER-PROMPT.md](REVIEWER-PROMPT.md) | Targeted phase-diff overlay on top of `reviewer/SKILL.md` + `CHECKLIST-CATALOG.md` |
 | [CONTRACT-TEMPLATE.json](CONTRACT-TEMPLATE.json) | Starter contract JSON (when not compiling from `plan.md`) |
+| [vale.ini](vale.ini) + `styles/STELite/` | Optional offline Vale STELite + RFC 2119 prose linter (runs automatically when `vale` is on `PATH`) |
