@@ -2390,6 +2390,10 @@ class TestSTELiteLints:
 
             The server updates the cache and the session token before persisting it to storage.
 
+            It updates the local ledger when appropriate.
+
+            This section defines the wire format.
+
             This single normative requirement explains the authentication flow and the retry policy and the circuit breaker state machine and the metrics emission and the audit logging and the fallback behavior and the timeout budget all in one overly long sentence.
         """)
         r = sculptor(["lint-spec", str(f)])
@@ -2399,7 +2403,11 @@ class TestSTELiteLints:
         assert "Advisory notes:" in out
         assert "[STELite.PassiveVoice]" in out
         assert "[STELite.AmbiguousPronoun]" in out
+        assert "[STELite.DanglingLeadPronoun]" in out
+        assert "[STELite.HedgingModals]" in out
         assert "[STELite.LongSentence]" in out
+        # Determiner ("This section defines...") must not trip DanglingLeadPronoun
+        assert "L10 [STELite.DanglingLeadPronoun]" not in out
 
     def test_lint_spec_vale_absent_falls_through_cleanly(self, tmp_path, monkeypatch):
         f = tmp_path / "spec.md"

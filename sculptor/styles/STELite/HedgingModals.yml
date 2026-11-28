@@ -1,0 +1,14 @@
+extends: existence
+message: "Avoid hedging phrase '%s' — state the concrete condition and behavior."
+level: suggestion
+ignorecase: true
+tokens:
+  - should probably
+  - might want to
+  - could potentially
+  - try to
+  - if possible
+  - when appropriate
+  - as appropriate
+  - where applicable
+  - as applicable
