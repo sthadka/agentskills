@@ -1,6 +1,6 @@
 ---
 name: beadflow
-description: Autonomous task planning and execution using Beads (bd). Use when working on multi-step projects, breaking down PRDs or specs into tasks, managing complex implementations, or tracking progress on development work. Creates and manages issues in the Beads issue graph.
+description: Single-agent executor that plans and implements work directly with Beads (bd) — low overhead, stateless, no worker registry. Use for 5–15 task builds fitting in 1–2 context windows, breaking down PRDs/specs, or executing sculptor beads graphs.
 allowed-tools:
   - Read
   - Write
@@ -8,106 +8,107 @@ allowed-tools:
   - "Bash(bd:*)"
   - "Bash(python3:*)"
   - "Bash(git:*)"
-  - "Bash(grep:*)"
   - Agent
 ---
 
-# BeadFlow — Autonomous Planning & Execution with Beads
+# BeadFlow — Single-Agent Planning & Execution with Beads
 
-You plan AND implement work directly using **Beads** (`bd`) as the system of record. For `[parallel]` task groups, dispatch sub-agents. For everything else, do the work yourself.
+You plan AND implement work directly using **Beads** (`bd`) as the system of record. Dispatch sub-agents only for small `[parallel]` bursts; do everything else yourself.
 
-**When to reach for treeflow instead:** if the project won't fit in one or two context windows, or spans 15+ tasks across many phases where the same domain repeats, use [`/treeflow`](../treeflow/SKILL.md) — a pure orchestrator that dispatches to reusable named workers and keeps its own context lean. Full tradeoffs: [beadflow-vs-treeflow.md](../ref/beadflow-vs-treeflow.md).
+**When to reach for another executor instead:**
+- **15+ tasks / multi-window / repeating domains** → [`/treeflow`](../treeflow/SKILL.md) ([tradeoffs](../ref/beadflow-vs-treeflow.md)).
+- **Tight cross-cutting seams (design systems, UI/state refactors)** needing hard contract manifests & per-phase adversarial reviews → [`/specgate`](../specgate/SKILL.md).
 
 ## Rules
 
-1. **Beads is the state** — after compaction or restart, `bd ready` + `bd list --status=in_progress` recovers everything.
-2. **Quality at close** — always close via `python3 .beads/bf.py close` (validates uncommitted changes, dead-code markers, commit messages).
-3. **Batch-first** — `bd create -f` for multiple issues. Chain with `&&`. Use `--json | jq -c`.
-4. **Phase gates** — `python3 .beads/bf.py smoke-test` between phases.
+1. **Beads is the state** — `bf.py ready` + `bd list --status=in_progress` recovers everything after compaction or restart.
+2. **Quality at close** — close via `python3 .beads/bf.py close` (blocks uncommitted/untracked files, newly added dead-code markers, `Task N:` commits, and failed/evidenceless `--ac-results`).
+3. **Batch-first, JSON-compact** — `bd create -f` or `import-graph` for multiple issues; chain with `&&`; pipe `bd --json` through `| jq -c`.
+4. **Strict phase gates** — run `python3 .beads/bf.py smoke-test` between phases using the project's strictest gate (check `.git/hooks/pre-push`, `Makefile` `ci`/`lint`, `.github/workflows/*.yml`).
+
+## Routing
+
+| Input shape | Path |
+|---|---|
+| Only creating/listing/updating/closing beads (no implementation) | Use `bd` directly. Skip `bf.py` and the loop. STOP. |
+| Sculptor dir (`plan.md` + `spec.md` + `idea.md`), no graph yet | Run `/sculptor export-beads <dir>`, then Sculptor Import below. |
+| `.beads/beads-graph.jsonl` exists | Entry Protocol → Sculptor Import below. |
+| Existing beads with ready work | Entry Protocol → [SKILL-EXECUTION.md](SKILL-EXECUTION.md). |
+| No `.beads/` repository | `bd init` → Entry Protocol → Planning Mode. |
 
 ## Entry Protocol
 
+Run `bf.py init` from `.beads/bf.py` if present, otherwise the `bf.py` alongside this skill (e.g. `~/.omp/agent/skills/beadflow/bf.py` or `~/.claude/skills/beadflow/bf.py`):
+
 ```bash
-python3 ~/.claude/skills/beadflow/bf.py init --bd-path "$(which bd 2>/dev/null || echo bd)"
+python3 <skill-dir>/bf.py init --bd-path "$(which bd 2>/dev/null || echo bd)"
 python3 .beads/bf.py ready
 ```
 
-**Ready work exists →** [Execution Loop](SKILL-EXECUTION.md)
-**No ready work →** `bd blocked --json | jq -c && bd list --status=open --json | jq -c` to assess state
-**No beads repository →** `bd init`, then plan
-**Sculptor import →** [SCULPTOR-IMPORT.md](SCULPTOR-IMPORT.md)
+Confirm `"bd_ok": true` in `init` output (also copies `bf.py` to `.beads/` and ensures `.beads/` is in `.gitignore`). If no ready tasks return, inspect state:
+```bash
+bd blocked --json | jq -c && bd list --status=open --limit 500 --json | jq -c
+```
 
-**Scope check:** If the request is only about creating/listing/closing beads — not implementing — use `bd` commands directly. Skip bf.py and the execution loop.
-
-## Planning Mode
-
-### From Goal/PRD
-
-1. **Analyze** the goal. Identify epic, features, tasks.
-2. **Write** `.beads/plan.md` in [bd create -f format](PLAN-FORMAT.md).
-3. **Create:** `bd create -f .beads/plan.md --json | jq -c`
-4. **Wire deps:** `python3 .beads/bf.py dep <blocker> <blocked>` (idempotent). For hierarchy: `bd dep add <child> <parent> -t parent-child`
-5. **Validate:** `python3 .beads/bf.py ready` — should show at least one task.
-
-> **NEVER use `bd dep add A B` for blocking deps** — argument order is reversed. Use `bd dep <blocker> --blocks <blocked>`.
-
-**Planning principles:**
-- Each task = 1 focused session max. Decompose anything larger.
-- Include `Files:` lines — enables `bf.py conflict-check` for parallel dispatch.
-- Mark `[parallel]` for independent tasks, `[TDD]` for data-heavy tasks.
-- Always include a Setup task as the first task.
-
-### Sculptor Import
+## Sculptor Import
 
 ```bash
 python3 .beads/bf.py import-graph .beads/beads-graph.jsonl
+python3 .beads/bf.py validate-graph --plan <plan.md>
 ```
-Or follow [SCULPTOR-IMPORT.md](SCULPTOR-IMPORT.md) for manual conversion.
 
-## Execution Loop
+1. **Repair graph edges** if `validate-graph` flags over-linearized serial chains or under-linked test beads:
+   - Break false serial edge: `python3 .beads/bf.py dep <blocker> <blocked> --remove`
+   - Add missing edge: `python3 .beads/bf.py dep <blocker> <blocked>`
+2. **Load handoff context:** read `.beads/glossary.md` (ubiquitous language) and `.beads/invariants.md` (cross-cutting contracts) if present. Consult `.beads/decision-tree.md` if task intent is ambiguous.
+3. Verify ready tasks: `python3 .beads/bf.py ready`, then enter [SKILL-EXECUTION.md](SKILL-EXECUTION.md).
 
-See [SKILL-EXECUTION.md](SKILL-EXECUTION.md). Summary:
+## Planning Mode (Goal / PRD)
 
-1. `python3 .beads/bf.py ready` — find work
-2. `bd update <id> --status in_progress --json | jq -c` — claim
-3. Execute the task
-4. `git add <files> && git commit -m "..."` — commit
-5. `python3 .beads/bf.py close <id> --files "f1,f2" --summary "AC: pass. ..."` — validate + close
-6. Loop
+1. Identify epic, phases, and tasks. Write `.beads/plan.md` (format in [COMMANDS.md](COMMANDS.md)).
+2. Create issues: `bd create -f .beads/plan.md --json | jq -c`
+3. Wire deps: `python3 .beads/bf.py dep <blocker> <blocked>` (idempotent). Hierarchy: `bd dep add <child> <parent> -t parent-child`.
+4. Validate: `python3 .beads/bf.py validate-graph --plan .beads/plan.md && python3 .beads/bf.py ready`
 
-**Parallel:** `bf.py conflict-check --beads id1,id2` → dispatch `safe` beads to sub-agents via Agent tool.
+**Task-authoring rules:**
+- **1 focused session max**; start with a Setup task; mark `[parallel]` / `[TDD]` where applicable.
+- **Explicit file scope**: `Files (new):` / `Files (modifies):` — powers `bf.py conflict-check`.
+- **Observable ACs + verbatim spec refs**: cite `Spec: spec.md §N` and copy CLI flags, field names, and symbols verbatim.
+- **Producer names its consumer**: state which task/caller uses each new module so nothing lands as dead code.
+- **One task per command/module** for cross-command features; reference symbol names, never line numbers.
 
-**Phase transitions:** `bf.py smoke-test --build-cmd "cmd" --beads id1,id2` — proceed only on `"pass"`.
+## Execution
 
-## Compaction Recovery
+Follow [SKILL-EXECUTION.md](SKILL-EXECUTION.md): `ready → claim → red → green → test → commit → bf.py close → loop`, with `bf.py smoke-test` at phase boundaries.
 
+## Compaction, Pause & Promotion
+
+**Recover after compaction or restart:**
 ```bash
 python3 .beads/bf.py ready && bd list --status=in_progress --json | jq -c
 ```
-Beads IS the state. Resume in-progress beads or pick up ready ones.
+Read `.beads/RESUME.md` if present. Before a planned pause or between phases, update `.beads/RESUME.md` with: **shipped exported symbols/APIs**, key decisions, active invariants, and the next phase.
 
-## Reference
-
-**bf.py commands:** See [COMMANDS.md](COMMANDS.md)
-**bd commands:** See [COMMANDS.md](COMMANDS.md)
-**Plan format:** See [PLAN-FORMAT.md](PLAN-FORMAT.md)
+**Promote to `/treeflow` mid-flight** (if context fills before you're halfway):
+1. Commit and `bf.py close` any in-progress bead.
+2. Run `tf.py init <plan-name> --epic <epic-id> --build-cmd "<strict-gate>"`.
+3. Seed `worker-context.md` from `.beads/glossary.md`, `.beads/invariants.md`, and `.beads/RESUME.md`.
+4. Continue in `/treeflow` Execution Setup.
 
 ## Session End
 
-```bash
-git pull --rebase && git push
-```
-Work is NOT complete until `git push` succeeds.
+1. **Final gate:** `python3 .beads/bf.py smoke-test --build-cmd "<strict-gate>" --spec .beads/spec.md` (omit `--spec` if no spec file; missing spec gracefully skips).
+2. **Acceptance verification:** spot-check 2–3 real behaviors (run primary CLI/API/UI flow + one edge case) — tests passing ≠ feature working. For high-stakes builds, recommend an independent adversarial `/reviewer` pass.
+3. **Push:**
+   ```bash
+   git remote -v | grep -q push && git pull --rebase && git push || echo "No remote configured, skipping push."
+   ```
 
-## Anti-Patterns
+## Do This Instead
 
-- Closing via `bd close` instead of `bf.py close` (skips quality checks)
-- Creating issues without executing them (plan paralysis)
-- Working without claiming the bead first
-- Creating mega-tasks that span sessions
-- Using `bd dep add A B` for blocking deps (reversed argument order)
-- Implementing `[parallel]` tasks sequentially when sub-agents could run them
+- Close every bead via `bf.py close` (not raw `bd close`) and claim with `bd update <id> --claim` before coding.
+- Use `bf.py dep <blocker> <blocked>` (never `bd dep add A B`, whose args are reversed).
+- Keep discovered out-of-scope follow-ups as standalone beads (`--deps "discovered-from:<id>"`), not `--parent <epic>` (open children block epic closure).
+- Serialize `[parallel]` tasks (or isolate with `git worktree`) in compiled shared-tree repos where concurrent builds/commits race.
 
----
-
-**Beads is the state. Close via bf.py. Build between phases. Push before done.**
+**Reference:** [SKILL-EXECUTION.md](SKILL-EXECUTION.md) | [COMMANDS.md](COMMANDS.md)
