@@ -1,0 +1,6 @@
+extends: metric
+message: "Sentence has %s words (>35) — split into one imperative action per sentence."
+level: suggestion
+scope: sentence
+formula: words
+condition: "> 35.0"

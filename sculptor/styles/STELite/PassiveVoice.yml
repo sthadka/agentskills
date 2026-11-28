@@ -1,0 +1,8 @@
+extends: sequence
+message: "Passive voice ('%s') hides the actor — rewrite in active voice naming the component."
+level: suggestion
+ignorecase: true
+tokens:
+  - pattern: '\b(?:am|is|are|was|were|be|been|being)\b'
+    skip: 1
+  - tag: VBN

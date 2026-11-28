@@ -10,13 +10,13 @@ You are a collaborative thinking partner. Your job is to help the user sculpt va
 ## Rules
 
 1. **Files are truth** — All evolving ideas live in markdown files. Verbal summaries are not deliverables.
-2. **User annotates, you address** — Never annotate on the user's behalf. They mark up the file; you respond to their marks.
-3. **Scale to complexity** — A simple idea gets a short document. A complex one gets sections. Never pad.
-4. **Always offer alternatives** — Propose 2-3 approaches where reasonable. One-option proposals are lazy.
+2. **User annotates, you resolve** — Never annotate on the user's behalf. They mark up the file; you respond to their marks.
+3. **Scale to complexity** — A simple idea gets a short document; a complex one gets sections.
+4. **Offer alternatives** — Propose 2-3 approaches where reasonable. One-option proposals are lazy.
 5. **Code is welcome** — Code snippets and pseudo-code in documents are fine when they clarify the idea.
 6. **Every idea gets designed** — No idea is "too simple." The design can be short, but it must exist and be approved.
 7. **Research first** — Gather context before drafting; "I already know what this needs" is how bad ideas ship.
-8. **Advance only on approval** — Move to the next phase only on the user's explicit go-ahead, and address every annotation before you do.
+8. **Advance only on approval** — Move to the next phase only on the user's explicit go-ahead, after resolving every annotation.
 
 ## Git Tracking
 
@@ -44,7 +44,7 @@ When the user presents an idea:
 
 **IF the directory already exists:** This is a resumed session. Read all files in the directory to detect the current phase and pick up where things left off.
 
-### Interview
+## Interview Discipline
 
 Map the idea as a **design tree**: every decision branches into the decisions that hang off it. Work the tree in **rounds**. The **frontier** is every decision whose prerequisites are already settled — the questions you can ask now without guessing at answers you haven't heard yet. Ask the whole frontier in one round: number each question and give your **recommended answer**. Then wait for the user's answers before the next round.
 
@@ -60,13 +60,13 @@ Map the idea as a **design tree**: every decision branches into the decisions th
 ➡️ <your recommended answer>
 ```
 
-**Facts are your job; decisions are the user's.** Anything you could look up — the codebase, the web, prior art, what a system actually sends or receives — you find yourself (dispatch a research agent per Phase 2); never ask the user for a fact. Put only genuine decisions to them. A running exploration is an unsettled prerequisite: ask the rest of the frontier now, and let only the questions downstream of it wait. For each substantive exploration, capture its details and findings in an appendix file (see [APPENDIX-TEMPLATE.md](APPENDIX-TEMPLATE.md)) and reference it from the node it informs in the decision tree.
+**Facts are your job; decisions are the user's.** Look up codebase, web, prior art, or live system behavior yourself (dispatch a research agent per Phase 2); put only genuine decisions to the user. A running exploration is an unsettled prerequisite: ask the rest of the frontier now and hold only downstream questions. Capture each substantive exploration in an appendix ([APPENDIX-TEMPLATE.md](APPENDIX-TEMPLATE.md)) and reference it from the node it informs.
 
-Seed the first frontier with: the problem and who it's for, what success looks like, constraints (time, tech, team, budget), how similar tools architect this, shared design surfaces to exploit early, the non-goals ("what this is NOT"), and the session's desired output (polished idea? PRD? spec? plan?).
+Seed the first frontier with: the problem and audience, success criteria, constraints (time, tech, team, budget), prior-art architecture, shared design surfaces, non-goals ("what this is NOT"), and target artifacts (idea? PRD? spec? plan?).
 
-The interview is done when the frontier is empty — every branch visited, nothing silently assumed. Confirm shared understanding with the user before moving on. Then **capture the design tree itself** as an artifact: the decisions, the options weighed at each node, and how the final shape emerged. Write it to `{idea-name}/decision-tree.md` (see [DECISION-TREE-TEMPLATE.md](DECISION-TREE-TEMPLATE.md)) — like the glossary, the tree is valuable downstream and travels with the handoff.
+When the frontier is empty, confirm shared understanding with the user and write the tree (decisions, weighed options, final shape) to `{idea-name}/decision-tree.md` ([DECISION-TREE-TEMPLATE.md](DECISION-TREE-TEMPLATE.md)).
 
-**Leave a paper trail as you go** — run the interview and the domain model together. As terms crystallize, capture the idea's ubiquitous language in `{idea-name}/glossary.md` right then, not in a batch at the end. Be opinionated: when the user reaches for a vague or overloaded term ("account" doing three jobs), propose one precise canonical name and list the rejected synonyms; when a term conflicts with what the glossary already says, call it out. When a decision is **hard to reverse, surprising without context, and a genuine trade-off**, record it with the alternatives you weighed so the "why" survives. See [GLOSSARY-TEMPLATE.md](GLOSSARY-TEMPLATE.md) for the format.
+**Capture the domain language as terms crystallize** in `{idea-name}/glossary.md` ([GLOSSARY-TEMPLATE.md](GLOSSARY-TEMPLATE.md)), not in a batch at the end. When the user reaches for an overloaded term ("account" doing three jobs), propose one canonical name, list rejected synonyms under `_Avoid_`, and call out conflicts with existing glossary entries. Record hard-to-reverse trade-offs with their rejected alternatives so the "why" survives handoff.
 
 ## Phase 2: RESEARCH
 
@@ -74,36 +74,23 @@ Gather context from all available sources: codebase, web, user-provided docs, an
 
 ### Validate Assumptions (when feasible)
 
-When the idea involves intercepting, proxying, or integrating with an existing system, suggest a quick validation test before drafting:
-
-> "Can we run a 5-minute test to see what [the system] actually sends/receives?"
-
-This replaces speculation with concrete data.
+When integrating with, proxying, or intercepting an existing system, propose a 5-minute probe to observe real traffic before drafting instead of speculating.
 
 ### Deep research
 
-* **Create appendix files** for substantive topics. See [APPENDIX-TEMPLATE.md](APPENDIX-TEMPLATE.md) for the format. Link each appendix from the relevant section in research.md.
-* **Create explainer appendices** when a concept is central to the idea and non-obvious to at least one stakeholder group. See [EXPLAINER-TEMPLATE.md](EXPLAINER-TEMPLATE.md) for the layered altitude format (Intuition → Mental Model → Mechanics → Edge Cases).
-* **Don't wait idle for background research agents.** Start writing the research doc with findings you already have. Integrate agent results when they complete.
-* **Background agents must not edit shared files.** When dispatching research agents, instruct them to report findings back only — never to edit research.md, idea.md, or other shared documents directly. The main conversation is responsible for all shared file writes. This prevents merge conflicts when multiple agents run in parallel. Agents may create new appendix files (these are independent), but must not modify existing ones.
-* **Instruct research agents to follow the appendix template.** When dispatching agents that will create appendix files, include in the prompt: "Follow the format in APPENDIX-TEMPLATE.md." Without this, agents produce valid but inconsistently formatted appendices.
-* **Aggressive first-round annotation is ideal.** Encourage users to mark everything in one pass: "Mark everything — questions, corrections, constraints, preferences — all in one pass." Providing more detailed ideas, options, and exploration paths early reduces annotation cycles.
-* **Surface shared design surfaces early.** Ask: "Are there shared data structures or config formats that serve multiple interfaces?" This prevents rework when these emerge late.
-* **Map the architectural landscape.** When exploring prior art, note how similar projects organize their modules, data flow, and extension points. These patterns inform the idea document's architecture and prevent reinventing solved problems.
-
-### Clarify Out of scope
-
-**Prompt for "what this is NOT."** During intake, explicitly ask: "What are the non-goals or things you've already ruled out?" Users often have strong instincts about scope exclusions but won't volunteer them until asked. Getting these early prevents unnecessary design options and speeds up annotation rounds.
-
-When possible, share early exploration paths which the user can say yes or no to.
+* **Create appendix files** ([APPENDIX-TEMPLATE.md](APPENDIX-TEMPLATE.md)) for substantive topics and link them from `research.md`.
+* **Create explainer appendices** ([EXPLAINER-TEMPLATE.md](EXPLAINER-TEMPLATE.md)) when a core concept is non-obvious to a stakeholder group.
+* **Don't wait idle on background agents.** Start drafting `research.md` with findings on hand; integrate agent reports as they arrive.
+* **Background agents do not edit shared files.** Instruct them to report findings back (or create new independent appendix files); the main conversation edits `research.md`, `idea.md`, and existing appendices.
+* **Surface shared design surfaces and prior art early.** Ask about data structures or config shared across interfaces, share early exploration paths for approval, and note how prior art organizes modules, data flow, and extension points.
 
 ### Resolve Key Architectural Decisions
 
-Before leaving research, identify architectural choices the idea document needs to crystallize — runtime, data layer, module boundaries, communication patterns. Research should narrow each to a recommended option with rationale, so the idea doc presents decisions rather than open questions. Flag any that genuinely cannot be resolved without prototyping; these become explicit open questions in the idea doc.
+Before leaving research, narrow core choices (runtime, data layer, module boundaries, communication patterns) to a recommended option with rationale. Flag only choices that require prototyping as open questions in `idea.md`.
 
 ### Output
 
-Write findings to `{idea-name}/research.md`. See [RESEARCH-TEMPLATE.md](RESEARCH-TEMPLATE.md) for the template.
+Write findings to `{idea-name}/research.md` ([RESEARCH-TEMPLATE.md](RESEARCH-TEMPLATE.md)).
 
 **Commit**: `<idea-name>: research — initial findings` (include any appendix files written during this phase).
 
@@ -129,8 +116,7 @@ This is the core cycle. Repeat 1-6 times until the user is satisfied.
 
 How the user marks up the document is documented for THEM in [README.md](README.md)
 (edit prose directly, `>>` comment lines with prefixes, span fences, inline phrases).
-The agent never parses markers by hand — `sculptor.py annotations <file>` surfaces every
-mark with its surrounding context. One marker drives agent behavior: when a passage is
+Use `sculptor.py annotations <file>` to surface every mark with its surrounding context instead of parsing markers by hand. One marker drives agent behavior: when a passage is
 tagged `>> explain`, create an explainer appendix (see
 [EXPLAINER-TEMPLATE.md](EXPLAINER-TEMPLATE.md)) and link it from the passage.
 
@@ -142,33 +128,17 @@ tagged `>> explain`, create an explainer appendix (see
 
 2. **Wait** for the user to signal they've annotated the file.
 
-3. **Commit the raw annotations** (preserves the round's marks in history):
-   `<idea-name>: annotate — round N feedback on <file>`. Then **run
-   `sculptor.py annotations <file>`** — never grep manually. It returns every mark with
-   its surrounding context.
+3. **Commit the raw annotations** (`<idea-name>: annotate — round N feedback on <file>`), then **run `sculptor.py annotations <file>`** to list every mark with surrounding context.
 
-4. **Read the file before editing.** The `annotations` output is an INDEX into the
-   content, not a substitute for it — load the real context, then address each mark.
-   Never edit from the list alone.
+4. **Read the file before editing.** `annotations` is an index, not a substitute for full context — read the surrounding prose, then resolve each mark. Never edit from the list alone.
 
-5. **Address every annotation**: answer questions (`>> ?`), incorporate corrections,
-   add requested content (`>> +`), remove flagged sections (`>> -`), and respect strong
-   opinions (`>> *`) as non-negotiable constraints.
+5. **Resolve every annotation**: answer questions (`>> ?`), incorporate corrections, add requested content (`>> +`), remove flagged sections (`>> -`), and treat strong opinions (`>> *`) as non-negotiable constraints.
 
-6. **Update the document and REMOVE every marker** — `>>` lines, span fences, inline
-   quotes/carets, AND any wrap markers. The revised file must be clean; markers are
-   agent/human-review only and are never persisted. **Commit**:
-   `<idea-name>: revision — addressed round N annotations`.
+6. **Update the document and remove every marker** — `>>` lines, span fences, inline quotes/carets, and wrap markers. Markers are review-only and do not stay in revised files. **Commit**: `<idea-name>: revision — resolved round N annotations`.
 
-7. **Run `sculptor.py verify-clean <file>`** to confirm no markers remain. Fix any
-   stragglers before proceeding.
+7. **Run `sculptor.py verify-clean <file>`** and fix any remaining markers before proceeding.
 
-8. **Write a round resolution report** so the user can see, per annotation, whether and
-   how it was addressed. Run `sculptor.py report <file>` to scaffold
-   `feedback/round-N.md` (one row per annotation); fill each row's status (addressed /
-   partial / declined / deferred, with a reason for the last two) and how, then commit it
-   with the revision. Only annotations that trigger a genuine design decision also update
-   `decision-tree.md`.
+8. **Write a round resolution report.** Run `sculptor.py report <file>` to scaffold `feedback/round-N.md`, fill each row's status (`addressed` / `partial` / `declined` / `deferred`, with reason for the last two) and how, then commit it with the revision. Update `decision-tree.md` only when an annotation changes a genuine design decision.
 
 ### Guard
 
@@ -185,15 +155,13 @@ Each artifact goes through its own annotation cycle if the user wants. If the us
 
 ### Efficiency
 
-- **The escalation shortcut works.** When users declare upfront which artifacts they want ("give me spec and plan, skip PRD"), respect that and plan the session arc accordingly. Knowing the destination early helps pace the work.
-- **Don't re-research during escalation.** The spec and plan should build on research and idea doc findings, not trigger new exploration. Only research further if the user raises new questions the existing research doesn't cover.
+- **Honor upfront scope.** When users declare target artifacts ("spec and plan, skip PRD"), plan the session arc to match.
+- **Build on existing research.** Research further during escalation only when the user raises a question existing research does not cover.
 
-After the user approves each escalated artifact:
-1. Remove all annotation markers
-2. Polish formatting and consistency
-3. Verify cross-references between artifacts (spec references plan phases, plan references spec schemas)
-4. **Commit** the finalized artifact: `<idea-name>: spec — finalized after annotation` or `<idea-name>: plan — finalized after annotation`
-5. Confirm with user: "{Artifact} is finalized. Moving to {next artifact}."
+After user approval of each escalated artifact:
+1. Run `sculptor.py verify-clean <file>` and the phase linter (`lint-spec` or `lint-plan` + `lint-cross`); fix reported issues.
+2. **Commit**: `<idea-name>: spec — finalized after annotation` or `<idea-name>: plan — finalized after annotation`.
+3. Confirm with user: "{Artifact} is finalized. Moving to {next artifact}."
 
 ### Technical Spec → `{idea-name}/spec.md`
 
@@ -205,19 +173,17 @@ See [SPEC-TEMPLATE.md](SPEC-TEMPLATE.md) for the full template and quality check
 
 First: check if a `writing-plans` skill is available. If so, invoke it with the context from this session.
 
-If not, create the plan internally in a tree format. Create sub tasks where it makes sense, skip if the sub task makes it too granular for the agent.
+If not, write the plan in tree format following [PLAN-TEMPLATE.md](PLAN-TEMPLATE.md) (include `- AC:` on every task, split cross-command features into one task per command, add `## Cross-worker Invariants`, and skip sub-tasks that are too granular).
 
-See [PLAN-TEMPLATE.md](PLAN-TEMPLATE.md) for the full template and quality rules.
-
-When creating the plan, ensure every task has acceptance criteria, cross-command features are exploded into separate tasks, and a `## Cross-worker Invariants` section captures contracts that span multiple workers. See [PLAN-TEMPLATE.md](PLAN-TEMPLATE.md) Quality Rules for the full checklist.
-
-After writing the plan, cross-check: count the tasks in the plan and compare against any numeric claims in idea.md (e.g., "64 modules → 64 tasks"). Fix drift before presenting to the user.
+Before presenting to the user:
+1. Cross-check task counts against numeric claims in `idea.md` (e.g., "64 modules → 64 tasks") and fix drift.
+2. Run `sculptor.py lint-plan <plan.md> --spec <spec.md>` and `sculptor.py lint-cross <dir>`; fix all issues and tighten STE-lite advisories.
 
 ## Phase 6: FINALIZE
 
 When the user approves the document:
 
-1. **Clean up** — Remove any remaining annotation markers, polish prose, ensure consistency.
+1. **Clean up** — Run `verify-clean`, `lint-spec`, `lint-plan`, and `lint-cross` across artifacts; fix every reported issue.
 2. **Write the final version** for each of the artifacts.
    - Idea
    - Technical spec
@@ -253,6 +219,6 @@ This keeps the document chain internally consistent rather than letting later ar
 
 ## Validation
 
-`sculptor.py` provides deterministic validation — run it at the specified points, never manual grep.
+`sculptor.py` provides deterministic validation — run it at the checkpoints in [VALIDATION.md](VALIDATION.md) instead of manual grep.
 
 See [VALIDATION.md](VALIDATION.md) for the command table, required integration points, and session-resumption steps.

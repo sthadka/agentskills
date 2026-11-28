@@ -2235,3 +2235,192 @@ class TestPhaseSizeAndContractsExport:
             for req in phases["all"]
             for item in req.get("must_not_exist", [])
         )
+
+
+# ── STE-lite Normative Prose & Glossary _Avoid_ Tests ────────
+
+
+class TestSTELiteLints:
+    def test_lint_plan_flags_vague_words_and_unless_on_normative_lines(self, tmp_path):
+        plan = textwrap.dedent("""\
+            # Implementation Plan: STELite
+
+            ## Setup
+            - [ ] S1: Init
+              - AC: environment is cleanly set up and robust
+
+            ## Phase 1: Core
+            - [ ] 1.1: Handle webhooks
+              - Contract: `handle_webhook(ev)`
+                - ERROR: handles malformed payloads gracefully unless debug flag is set
+              - AC: retries appropriately, etc.
+              - Negative-Boundary: should ideally not overwrite existing records
+
+            ## Cross-worker Invariants
+            - Close phase unless check-phase fails
+            - BANNED `INSERT OR REPLACE` in `internal/` — use explicit upsert
+
+            ## Dependencies
+            S1 blocks 1.1
+
+            ## Risks
+            Narrative prose can mention graceful degradation, clean architecture, unless noted, etc.
+        """)
+        f = tmp_path / "plan.md"
+        f.write_text(plan)
+        r = sculptor(["lint-plan", str(f)])
+        assert r["returncode"] == 0
+        out = r["stdout"]
+        assert "Advisory notes:" in out
+        assert "cleanly, robust" in out
+        assert "gracefully" in out
+        assert "appropriately, etc." in out
+        assert "should ideally" in out
+        assert "uses `unless`" in out
+        # Non-normative narrative under Risks must not be flagged
+        risks_line = next(
+            i for i, l in enumerate(plan.splitlines(), 1) if "Narrative prose" in l
+        )
+        assert f"L{risks_line}:" not in out
+
+    def test_lint_plan_ignores_inline_code_and_etc_paths(self, tmp_path):
+        plan = textwrap.dedent("""\
+            # Implementation Plan: CleanPaths
+
+            ## Setup
+            - [ ] S1: Init
+              - AC: reads `/etc/hosts` and writes /etc/app.conf with mode 0644
+
+            ## Phase 1: Core
+            - [ ] 1.1: Token parser
+              - AC: preserves literal `gracefully` and `unless` tokens verbatim
+
+            ## Cross-worker Invariants
+            - BANNED `gracefully_fail` in `src/` — return typed error instead
+
+            ## Dependencies
+            None
+
+            ## Risks
+            None
+        """)
+        f = tmp_path / "plan.md"
+        f.write_text(plan)
+        r = sculptor(["lint-plan", str(f)])
+        assert r["returncode"] == 0
+        assert "Advisory notes:" not in r["stdout"]
+
+    def test_lint_cross_enforces_glossary_avoid_terms_in_prose_only(self, idea_dir):
+        write_file(idea_dir / "glossary.md", """\
+            # Shop — Glossary
+
+            ## Language
+
+            **Order**:
+            A customer's request to buy.
+            _Avoid_: purchase, payment request
+
+            **Customer**:
+            A person or organization placing orders.
+            _Avoid_: client, account
+        """)
+        write_file(idea_dir / "spec.md", """\
+            # Spec
+            ## Data Model
+            Each Order records a purchase from a client.
+            See [appendix-purchase.md](appendix-purchase.md) for payload samples.
+            Literal identifier `purchase_id` and `account` in backticks are allowed.
+            ```sql
+            -- purchase and client inside fenced code block are allowed
+            CREATE TABLE orders (purchase_id TEXT, account TEXT);
+            ```
+        """)
+        write_file(idea_dir / "appendix-purchase.md", "# Samples\n")
+        write_file(idea_dir / "plan.md", """\
+            # Plan
+            ## Setup
+            - [ ] S1: Init
+              - AC: Order table created without handling payment request directly
+        """)
+        r = sculptor(["lint-cross", str(idea_dir)])
+        assert r["returncode"] == 1
+        out = r["stdout"]
+        assert 'spec.md L3: glossary _Avoid_ term "purchase" — use "Order"' in out
+        assert 'spec.md L3: glossary _Avoid_ term "client" — use "Customer"' in out
+        assert 'plan.md L4: glossary _Avoid_ term "payment request" — use "Order"' in out
+        # Backticked/fenced `account` and link target `appendix-purchase.md` must not trigger
+        assert '"account"' not in out
+        assert "spec.md L4" not in out
+        assert "spec.md L5" not in out
+
+    def test_lint_cross_passes_when_canonical_terms_used(self, idea_dir):
+        write_file(idea_dir / "glossary.md", """\
+            # Shop — Glossary
+
+            **Order**:
+            A customer's request to buy.
+            _Avoid_: purchase, transaction
+        """)
+        write_file(idea_dir / "spec.md", """\
+            # Spec
+            ## Architecture
+            Orders flow through the OrderService.
+        """)
+        write_file(idea_dir / "plan.md", """\
+            # Plan
+            ## Setup
+            - [ ] S1: Build OrderService
+              - Spec: spec.md §Architecture
+              - AC: creates an Order and returns its id
+        """)
+        r = sculptor(["lint-cross", str(idea_dir)])
+        assert r["returncode"] == 0
+        assert "PASS" in r["stdout"]
+
+    def test_lint_spec_runs_vale_stel_advisories_when_available(self, tmp_path):
+        import shutil
+        if not shutil.which("vale"):
+            pytest.skip("vale not installed")
+        f = tmp_path / "spec.md"
+        write_file(f, """\
+            # Technical Spec: Demo
+
+            ## API Surface
+            The session token is invalidated on logout.
+
+            The server updates the cache and the session token before persisting it to storage.
+
+            This single normative requirement explains the authentication flow and the retry policy and the circuit breaker state machine and the metrics emission and the audit logging and the fallback behavior and the timeout budget all in one overly long sentence.
+        """)
+        r = sculptor(["lint-spec", str(f)])
+        assert r["returncode"] == 0
+        out = r["stdout"]
+        assert "PASS" in out
+        assert "Advisory notes:" in out
+        assert "[STELite.PassiveVoice]" in out
+        assert "[STELite.AmbiguousPronoun]" in out
+        assert "[STELite.LongSentence]" in out
+
+    def test_lint_spec_vale_absent_falls_through_cleanly(self, tmp_path, monkeypatch):
+        f = tmp_path / "spec.md"
+        write_file(f, """\
+            # Technical Spec: Demo
+
+            ## Architecture
+            The worker validates each event and writes one row to SQLite.
+        """)
+        monkeypatch.setattr(sculptor_mod.shutil, "which", lambda _name: None)
+        notes = sculptor_mod.run_vale_advisories(f)
+        assert len(notes) == 1
+        assert "vale not found" in notes[0]
+
+    def test_lint_spec_vale_error_never_blocks_lint(self, tmp_path, monkeypatch):
+        f = tmp_path / "spec.md"
+        f.write_text("# Spec\n\nClean prose.\n")
+        monkeypatch.setattr(sculptor_mod.shutil, "which", lambda _name: "/fake/vale")
+        def _boom(*_a, **_kw):
+            raise OSError("exec format error")
+        monkeypatch.setattr(sculptor_mod.subprocess, "run", _boom)
+        notes = sculptor_mod.run_vale_advisories(f)
+        assert len(notes) == 1
+        assert "vale skipped" in notes[0]

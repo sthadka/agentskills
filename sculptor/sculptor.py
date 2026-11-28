@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -528,6 +529,60 @@ def extract_manifest_paths(text: str) -> set[str]:
     return paths
 
 
+VALE_CONFIG = Path(__file__).resolve().parent / 'vale.ini'
+
+
+def run_vale_advisories(filepath: Path) -> list[str]:
+    """Optional additive Vale STELite advisories (passive voice, ambiguous pronouns, >35w sentences)."""
+    if not VALE_CONFIG.exists():
+        return []
+    vale_bin = shutil.which('vale')
+    if not vale_bin:
+        return ['vale not found on PATH — skipping optional grammar/passive-voice advisories']
+
+    try:
+        proc = subprocess.run(
+            [
+                vale_bin,
+                '--no-global',
+                f'--config={VALE_CONFIG}',
+                '--output=JSON',
+                str(filepath),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return [f'vale skipped ({exc})']
+
+    stdout = proc.stdout.strip()
+    if not stdout:
+        err = (proc.stderr or '').strip().splitlines()
+        if proc.returncode != 0 and err:
+            return [f'vale skipped ({err[0][:100]})']
+        return []
+
+    try:
+        payload = json.loads(stdout)
+    except json.JSONDecodeError:
+        err = (proc.stderr or stdout).strip().splitlines()
+        msg = err[0][:100] if err else 'invalid JSON output'
+        return [f'vale skipped ({msg})']
+
+    alerts: list[tuple[int, str, str]] = []
+    for file_alerts in payload.values():
+        if not isinstance(file_alerts, list):
+            continue
+        for alert in file_alerts:
+            line = int(alert.get('Line', 0))
+            check = str(alert.get('Check', 'STELite'))
+            message = str(alert.get('Message', '')).strip()
+            alerts.append((line, check, message))
+
+    alerts.sort(key=lambda a: (a[0], a[1]))
+    return [f'L{line} [{check}]: {msg}' for line, check, msg in alerts]
+
 def cmd_lint_spec(args: list[str]) -> int:
     if not args:
         print('Usage: sculptor lint-spec <spec.md>')
@@ -613,13 +668,23 @@ def cmd_lint_spec(args: list[str]) -> int:
     if annotations:
         issues.append(f'{len(annotations)} unaddressed annotation(s) remaining')
 
+    notes = run_vale_advisories(filepath)
+
     if not issues:
         print(f'PASS — {filepath.name} looks clean')
+        if notes:
+            print('\nAdvisory notes:')
+            for note in notes:
+                print(f'  ℹ {note}')
         return 0
 
     print(f'{len(issues)} issue(s) in {filepath.name}:\n')
     for issue in issues:
         print(f'  ✗ {issue}')
+    if notes:
+        print('\nAdvisory notes:')
+        for note in notes:
+            print(f'  ℹ {note}')
     return 1
 
 
@@ -657,6 +722,127 @@ def parse_spec_coverage_table(text: str) -> list[dict]:
             rows.append({'spec_section': cells[0], 'task_ref': cells[1]})
 
     return rows
+
+_FENCE_LINE_RE = re.compile(r'^[ \t]*(```|~~~)')
+_INLINE_CODE_RE = re.compile(r'`[^`]+`')
+_MD_LINK_TARGET_RE = re.compile(r'\]\([^)]*\)')
+_GLOSSARY_TERM_RE = re.compile(r'^\s*\*\*([^*]+)\*\*:?\s*$')
+_GLOSSARY_AVOID_RE = re.compile(
+    r'^\s*(?:-\s*)?(?:[_*]{1,2})?Avoid(?:[_*]{1,2})?:\s*(.+)$',
+    re.IGNORECASE,
+)
+_NORMATIVE_LINE_RE = re.compile(
+    r'^\s*(?:-\s*)?(?:AC|Negative-Boundary|Contract|PRECONDITION|POSTCONDITION|ERROR):'
+)
+_STE_VAGUE_RE = re.compile(
+    r'\b(?:should\s+ideally|ideally|appropriately|cleanly|properly|robust(?:ly)?|gracefully|as\s+needed)\b'
+    r'|(?<![\w/])etc\.?(?![\w/])',
+    re.IGNORECASE,
+)
+_STE_UNLESS_RE = re.compile(r'\bunless\b', re.IGNORECASE)
+
+
+def _strip_inline_code_and_links(line: str) -> str:
+    """Blank inline code spans and markdown link targets so identifiers/URLs aren't linted as prose."""
+    cleaned = _INLINE_CODE_RE.sub(' ', line)
+    return _MD_LINK_TARGET_RE.sub(']( )', cleaned)
+
+
+def _iter_prose_lines(text: str):
+    """Yield (1-based lineno, prose_line) skipping fenced code blocks and inline code."""
+    in_fence = False
+    fence_char = ''
+    for lineno, line in enumerate(text.splitlines(), 1):
+        m = _FENCE_LINE_RE.match(line)
+        if m:
+            marker = m.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+            elif marker[0] == fence_char:
+                in_fence = False
+                fence_char = ''
+            continue
+        if not in_fence:
+            yield lineno, _strip_inline_code_and_links(line)
+
+
+def parse_glossary_avoid(text: str) -> list[tuple[str, str]]:
+    """Extract (avoid_term, canonical_term) pairs from glossary.md `_Avoid_:` lines."""
+    entries: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    current_term = ''
+    in_fence = False
+    fence_char = ''
+    for line in text.splitlines():
+        fm = _FENCE_LINE_RE.match(line)
+        if fm:
+            marker = fm.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+            elif marker[0] == fence_char:
+                in_fence = False
+                fence_char = ''
+            continue
+        if in_fence:
+            continue
+
+        tm = _GLOSSARY_TERM_RE.match(line)
+        if tm:
+            current_term = tm.group(1).strip()
+            continue
+
+        am = _GLOSSARY_AVOID_RE.match(line)
+        if am and current_term:
+            raw_items = re.split(r'[,;]', am.group(1))
+            for raw in raw_items:
+                term = raw.strip().strip('`"\'').rstrip('.').strip()
+                if len(term) < 2 or term.lower() in ('none', 'n/a', 'na'):
+                    continue
+                key = (term.lower(), current_term)
+                if key not in seen:
+                    seen.add(key)
+                    entries.append((term, current_term))
+    return entries
+
+
+def lint_normative_prose(text: str) -> list[str]:
+    """STE-lite advisory checks on plan.md normative lines (AC, Negative-Boundary, Contract, Invariants)."""
+    findings: list[str] = []
+    in_invariants = False
+    for lineno, line in _iter_prose_lines(text):
+        hm = re.match(r'^##\s+(.+?)\s*$', line)
+        if hm:
+            in_invariants = hm.group(1).strip().lower() == 'cross-worker invariants'
+            continue
+
+        is_normative = bool(_NORMATIVE_LINE_RE.match(line)) or (
+            in_invariants and bool(re.match(r'^\s*-\s+', line))
+        )
+        if not is_normative:
+            continue
+
+        vague_hits: list[str] = []
+        seen_vague: set[str] = set()
+        for m in _STE_VAGUE_RE.finditer(line):
+            tok = m.group(0).strip()
+            low = tok.lower()
+            if low not in seen_vague:
+                seen_vague.add(low)
+                vague_hits.append(tok)
+        if vague_hits:
+            findings.append(
+                f'L{lineno}: vague normative wording ({", ".join(vague_hits)}) — '
+                f'replace with observable pass/fail criteria'
+            )
+
+        if _STE_UNLESS_RE.search(line):
+            findings.append(
+                f'L{lineno}: normative line uses `unless` — '
+                f'rewrite condition-first (`If <condition>, <action>`)'
+            )
+    return findings
 
 
 def cmd_lint_plan(args: list[str]) -> int:
@@ -837,6 +1023,9 @@ def cmd_lint_plan(args: list[str]) -> int:
                 f'consider splitting so phase diffs stay small for adversarial review'
             )
 
+    # 8d. Normative STE-lite advisory — vague wording or trailing `unless` on ACs/contracts/invariants
+    notes.extend(lint_normative_prose(text))
+
     # 9. Remaining annotations
     annotations = parse_annotations(filepath)
     if annotations:
@@ -918,6 +1107,31 @@ def cmd_lint_cross(args: list[str]) -> int:
                     f'Plan references `Spec §{ref_clean}` but no matching '
                     f'section in spec.md'
                 )
+
+    # 4. Glossary _Avoid_ synonym enforcement across spec.md and plan.md prose
+    glossary_path = idea_dir / 'glossary.md'
+    if glossary_path.exists():
+        avoid_entries = parse_glossary_avoid(glossary_path.read_text())
+        for doc_name in ('spec.md', 'plan.md'):
+            doc_path = idea_dir / doc_name
+            if not doc_path.exists():
+                continue
+            prose_lines = list(_iter_prose_lines(doc_path.read_text()))
+            for avoid_term, canonical in avoid_entries:
+                pattern = re.compile(
+                    rf'(?<![\w/-]){re.escape(avoid_term)}(?![\w/-])',
+                    re.IGNORECASE,
+                )
+                hit_lines = [
+                    f'L{ln}' for ln, line in prose_lines if pattern.search(line)
+                ]
+                if hit_lines:
+                    shown = ', '.join(hit_lines[:5])
+                    extra = f' (+{len(hit_lines) - 5} more)' if len(hit_lines) > 5 else ''
+                    issues.append(
+                        f'{doc_name} {shown}{extra}: glossary _Avoid_ term '
+                        f'"{avoid_term}" — use "{canonical}"'
+                    )
 
     if not issues:
         print(f'PASS — cross-document checks clean in {idea_dir.name}/')

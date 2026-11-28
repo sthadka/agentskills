@@ -1,0 +1,11 @@
+extends: sequence
+message: "Ambiguous pronoun '%s' after multiple nouns — name the exact subject."
+level: suggestion
+ignorecase: true
+tokens:
+  - tag: NN|NNP|NNPS|NNS
+    skip: 8
+    min: 2
+  - pattern: '\b(?:it|its|they|them|their)\b'
+    tag: PRP|PRP$
+    target: true

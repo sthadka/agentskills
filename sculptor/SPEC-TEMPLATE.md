@@ -28,6 +28,16 @@ Include representative sample payloads in fenced code blocks for complex externa
 initialization patterns to avoid, idiomatic preferences (e.g. `any` vs `interface{}`)]
 ```
 
+## Normative Prose (STE-lite)
+
+Apply these rules to **behavioral requirements, API error rules, edge cases, and constraints** — leave Architecture rationale and `Known Gotchas` in normal readable prose:
+
+1. **Condition first, then action** — Write `If <condition>, <action>.` Never bury exceptions behind trailing `unless` or `except when`.
+2. **One imperative action per sentence (active voice)** — Split compound requirements so an implementing agent cannot satisfy clause A and drop clause B.
+3. **Canonical terms verbatim** — Use `glossary.md` terms everywhere; never substitute its `_Avoid_` synonyms in spec prose.
+4. **Observable criteria, no vague modals or quality adjectives** — Never write `appropriately`, `cleanly`, `properly`, `robust`, `gracefully`, `should ideally`, `as needed`, or `etc.` in requirements; state measurable outcomes (`exit 0`, `HTTP 409`, `0 matches`, `preserves X`).
+5. **Explicit negative imperatives** — State non-obvious boundaries with `Do not ...` instead of leaving them implied.
+
 ## Quality Checklist
 
 Before finalizing, verify the spec includes:
@@ -36,6 +46,7 @@ Before finalizing, verify the spec includes:
 - Sample payloads for external data the system will consume
 - Language/framework version requirements and feature availability
 - Known pitfalls with the chosen tech stack
+- Normative rules (behavioral requirements, error handling, edge cases) follow STE-lite: condition-first, observable pass/fail criteria, explicit `Do not ...` boundaries, and canonical `glossary.md` terms
 
 ## Conditional Sections
 
