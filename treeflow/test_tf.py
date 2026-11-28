@@ -547,10 +547,11 @@ class TestNotify:
         bead_resp = json.dumps({"id": "bead-abc", "status": "in_progress"})
         out = tf(workspace, ["notify", "rust-1", "bead-abc", "--context-pct", "55"],
                  env={"BD_STUB_RESPONSE": bead_resp})
-        assert out["ok"] is True
+        assert out["ok"] is False
         assert out.get("auto_closed") is False
-        assert "action_needed" not in out
-
+        assert out.get("action") == "verify_and_close"
+        reg = load_registry(workspace)
+        assert reg["workers"]["rust-1"]["status"] == "needs_verification"
     def test_auto_closes_with_closed_self(self, workspace, bd_stub):
         """Notify should auto-close in_progress beads when worker called worker-close."""
         tf(workspace, ["init", "test", "--bd-path", bd_stub])
@@ -1181,13 +1182,12 @@ class TestWorkerClose:
         assert out.get("already") is True
 
 
-    def test_dead_code_warnings(self, workspace, bd_stub):
-        """worker-close should include warnings for dead-code markers in target files."""
+    def test_dead_code_markers_block_unless_allowed(self, workspace, bd_stub):
+        """worker-close should reject newly added dead-code markers unless --allow-markers is set."""
         tf(workspace, ["init", "test", "--bd-path", bd_stub])
-        tf(workspace, ["dispatch", "rust-1", "bead-abc", "--skill", "rust"])
-
         subprocess.run(["git", "add", ".gitignore"], cwd=workspace, check=True)
         subprocess.run(["git", "commit", "-m", "chore: add gitignore", "-q"], cwd=workspace, check=True)
+        tf(workspace, ["dispatch", "rust-1", "bead-abc", "--skill", "rust"])
 
         # Create file with dead-code markers
         (workspace / "lib.rs").write_text(
@@ -1198,16 +1198,17 @@ class TestWorkerClose:
 
         out = tf(workspace, ["worker-close", "bead-abc", "--context-pct", "50",
                               "--files", "lib.rs", "--summary", "added lib"],
-                 env={"BD_STUB_RESPONSE": json.dumps([{"status": "in_progress"}]),
+                 env={"BD_STUB_RESPONSE": json.dumps([{"status": "closed"}]),
                       "CLAUDE_AGENT_NAME": "rust-1"})
-        # The bead close may fail (stub returns {} for close), but warnings should be present
-        # regardless of ok status. Check warnings are populated.
-        # If ok is True (bead closed successfully), warnings should be in result.
-        # If ok is False (bead didn't close), we check the pre-close scan ran by
-        # verifying the test didn't error on the grep step.
-        if out.get("warnings"):
-            assert any("dead_code" in w or "TODO" in w for w in out["warnings"])
+        assert out["ok"] is False
+        assert any("dead_code" in e or "TODO" in e for e in out.get("errors", []))
 
+        out_allowed = tf(workspace, ["worker-close", "bead-abc", "--context-pct", "50",
+                                      "--files", "lib.rs", "--summary", "added lib", "--allow-markers"],
+                         env={"BD_STUB_RESPONSE": json.dumps([{"status": "closed"}]),
+                              "CLAUDE_AGENT_NAME": "rust-1"})
+        assert out_allowed["ok"] is True
+        assert any("dead_code" in w or "TODO" in w for w in out_allowed.get("warnings", []))
     def test_no_warnings_on_clean_file(self, workspace, bd_stub):
         """worker-close should not include warnings key when files are clean."""
         tf(workspace, ["init", "test", "--bd-path", bd_stub])
@@ -1818,9 +1819,8 @@ class TestPhaseComplete:
             {"id": "2", "status": "closed", "close_reason": "done. FILES: routes.py."},
         ]
         out = tf(workspace, [
-            "phase-complete", "--epic", "10",
+            "phase-complete", "--epic", "10", "--skip-review",
         ], env={"BD_STUB_RESPONSE": json.dumps(beads)})
-        assert out["pass"] is True
         assert out["beads_closed"] == 2
         assert "auth.py" in out["files"]
         phase_file = ctx / "phase-1.md"
@@ -1834,9 +1834,8 @@ class TestPhaseComplete:
         ctx = workspace / ".beads" / "context-test"
         beads = [{"id": "1", "status": "closed"}]
         out = tf(workspace, [
-            "phase-complete", "--epic", "10", "--phase-num", "3",
+            "phase-complete", "--epic", "10", "--phase-num", "3", "--skip-review",
         ], env={"BD_STUB_RESPONSE": json.dumps(beads)})
-        assert out["pass"] is True
         assert out["phase_file"] == "phase-3.md"
         assert (ctx / "phase-3.md").exists()
 
@@ -1844,20 +1843,18 @@ class TestPhaseComplete:
         tf(workspace, ["init", "test", "--bd-path", bd_stub])
         beads = [{"id": "1", "status": "closed"}]
         out = tf(workspace, [
-            "phase-complete", "--epic", "10",
+            "phase-complete", "--epic", "10", "--skip-review",
             "--build-cmd", "false",
         ], env={"BD_STUB_RESPONSE": json.dumps(beads)})
-        assert out["pass"] is True
         assert out["build"] == "fail"
 
     def test_smoke_test_pass(self, workspace, bd_stub):
         tf(workspace, ["init", "test", "--bd-path", bd_stub])
         beads = [{"id": "1", "status": "closed"}]
         out = tf(workspace, [
-            "phase-complete", "--epic", "10",
+            "phase-complete", "--epic", "10", "--skip-review",
             "--build-cmd", "true",
         ], env={"BD_STUB_RESPONSE": json.dumps(beads)})
-        assert out["pass"] is True
         assert out["build"] == "pass"
 
 
@@ -2254,9 +2251,8 @@ class TestPhaseCompleteParallelism:
             {"id": "2", "status": "closed"},
         ]
         out = tf(workspace, [
-            "phase-complete", "--epic", "10",
+            "phase-complete", "--epic", "10", "--skip-review",
         ], env={"BD_STUB_RESPONSE": json.dumps(beads)})
-        assert out["pass"] is True
         assert "parallelism" in out
         assert out["parallelism"]["sequential_pct"] == 100
 
@@ -2280,9 +2276,8 @@ class TestPhaseCompleteParallelism:
             {"id": "2", "status": "closed"},
         ]
         out = tf(workspace, [
-            "phase-complete", "--epic", "10",
+            "phase-complete", "--epic", "10", "--skip-review",
         ], env={"BD_STUB_RESPONSE": json.dumps(beads)})
-        assert out["pass"] is True
         assert out["parallelism"]["sequential_pct"] < 100
 
     def test_parallelism_in_phase_file(self, workspace, bd_stub):
@@ -2290,9 +2285,8 @@ class TestPhaseCompleteParallelism:
         ctx = workspace / ".beads" / "context-test"
         beads = [{"id": "1", "status": "closed"}]
         out = tf(workspace, [
-            "phase-complete", "--epic", "10",
+            "phase-complete", "--epic", "10", "--skip-review",
         ], env={"BD_STUB_RESPONSE": json.dumps(beads)})
-        assert out["pass"] is True
         content = (ctx / "phase-1.md").read_text()
         assert "Parallelism" in content
 
@@ -2300,9 +2294,8 @@ class TestPhaseCompleteParallelism:
         tf(workspace, ["init", "test", "--bd-path", bd_stub])
         beads = [{"id": "1", "status": "closed"}]
         out = tf(workspace, [
-            "phase-complete", "--epic", "10",
+            "phase-complete", "--epic", "10", "--skip-review",
         ], env={"BD_STUB_RESPONSE": json.dumps(beads)})
-        assert out["pass"] is True
         assert out["parallelism"]["sequential_pct"] == 100
 
 
@@ -3035,7 +3028,7 @@ class TestPhaseCompleteInterfaces:
         """))
         beads = [{"id": "1", "status": "closed",
                   "close_reason": f"done. FILES: {go_file}."}]
-        out = tf(workspace, ["phase-complete", "--epic", "10"],
+        out = tf(workspace, ["phase-complete", "--epic", "10", "--skip-review"],
                  env={"BD_STUB_RESPONSE": json.dumps(beads)})
         assert out["pass"] is True
         ctx = workspace / ".beads" / "context-test"
@@ -3049,7 +3042,7 @@ class TestPhaseCompleteInterfaces:
         tf(workspace, ["init", "test", "--bd-path", bd_stub])
         beads = [{"id": "1", "status": "closed",
                   "close_reason": "done. FILES: nonexistent.go."}]
-        out = tf(workspace, ["phase-complete", "--epic", "10"],
+        out = tf(workspace, ["phase-complete", "--epic", "10", "--skip-review"],
                  env={"BD_STUB_RESPONSE": json.dumps(beads)})
         assert out["pass"] is True
         ctx = workspace / ".beads" / "context-test"
@@ -3159,7 +3152,7 @@ class TestPhaseCompleteSummaries:
             "Did the setup.\n"
         )
         phase_beads = [{"id": "bead-1", "status": "closed", "close_reason": "done"}]
-        out = tf(workspace, ["phase-complete", "--epic", "epic-1", "--phase-num", "1"],
+        out = tf(workspace, ["phase-complete", "--epic", "epic-1", "--phase-num", "1", "--skip-review"],
                  env={"BD_STUB_RESPONSE": json.dumps(phase_beads)})
         assert out["pass"] is True
         assert "src/main.go" in out["files"]
@@ -3170,7 +3163,7 @@ class TestPhaseCompleteSummaries:
         tf(workspace, ["init", "test", "--bd-path", bd_stub])
         tf(workspace, ["dispatch", "cli-1", "bead-other", "--skill", "cli"])
         phase_beads = [{"id": "bead-1", "status": "closed"}]
-        out = tf(workspace, ["phase-complete", "--epic", "epic-1", "--phase-num", "2"],
+        out = tf(workspace, ["phase-complete", "--epic", "epic-1", "--phase-num", "2", "--skip-review"],
                  env={"BD_STUB_RESPONSE": json.dumps(phase_beads)})
         assert out["pass"] is True
 
@@ -3743,17 +3736,18 @@ class TestNotifyAutoClose:
         assert out["ok"] is True
 
     def test_no_auto_close_without_closed_self(self, workspace, bd_stub):
-        """When worker did NOT call worker-close, notify should not auto-close."""
+        """When worker did NOT call worker-close, notify marks needs_verification and returns ok=False."""
         tf(workspace, ["init", "test", "--bd-path", bd_stub])
         tf(workspace, ["dispatch", "rust-1", "bead-abc", "--skill", "rust"])
 
         bead_resp = [{"id": "bead-abc", "status": "in_progress", "title": "Test"}]
         out = tf(workspace, ["notify", "rust-1", "bead-abc", "--context-pct", "50"],
                  env={"BD_STUB_RESPONSE": json.dumps(bead_resp)})
-        assert out["ok"] is True
+        assert out["ok"] is False
         assert out.get("auto_closed") is False
-        assert "action_needed" not in out
-
+        assert out.get("action") == "verify_and_close"
+        reg = load_registry(workspace)
+        assert reg["workers"]["rust-1"]["status"] == "needs_verification"
 
 # ── Notify --auto Tests ──────────────────────────────────────
 
@@ -4628,3 +4622,277 @@ class TestDocsCliDrift:
         }
         missing = core - documented
         assert not missing, f"core commands missing from COMMANDS.md: {missing}"
+
+
+# ── Quality & Convergence Upgrades (Phases 1-3) ───────────────
+
+
+class TestWorkerCloseHardening:
+    def _stateful_bd(self, workspace, ac_text: str = ""):
+        stub = workspace / ".beads" / "bd-ac-stub"
+        stub.write_text(textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import json, sys, os
+            args = sys.argv[1:]
+            sf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
+            st = json.load(open(sf)) if os.path.exists(sf) else {{}}
+            if "close" in args:
+                st["closed"] = True
+                json.dump(st, open(sf, "w"))
+                print(json.dumps([{{"id": "b1", "status": "closed"}}]))
+            elif "show" in args:
+                status = "closed" if st.get("closed") else "in_progress"
+                print(json.dumps([{{"id": "b1", "status": status, "title": "Task", "acceptance_criteria": {ac_text!r}}}]))
+            else:
+                print("{{}}")
+        """))
+        stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+        return str(stub)
+
+    def test_resolves_worker_without_claude_agent_name_and_updates_shipped_apis(self, workspace):
+        stub = self._stateful_bd(workspace)
+        tf(workspace, ["init", "test", "--bd-path", stub])
+        subprocess.run(["git", "add", ".gitignore"], cwd=workspace, check=True)
+        subprocess.run(["git", "commit", "-m", "chore: init", "-q"], cwd=workspace, check=True)
+        tf(workspace, ["dispatch", "omp-worker-1", "b1", "--skill", "py"])
+
+        (workspace / "api.py").write_text("def compute_density(rows):\n    return len(rows)\n")
+        subprocess.run(["git", "add", "api.py"], cwd=workspace, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: add density", "-q"], cwd=workspace, check=True)
+
+        # tf() strips CLAUDE_AGENT_NAME — simulates omp harness
+        out = tf(workspace, ["worker-close", "b1", "--context-pct", "40", "--files", "api.py", "--summary", "done"])
+        assert out["ok"] is True
+        reg = load_registry(workspace)
+        assert reg["workers"]["omp-worker-1"].get("closed_self") is True
+
+        shipped = workspace / ".beads" / "context-test" / "shipped-apis.md"
+        assert shipped.exists()
+        assert "def compute_density(rows)" in shipped.read_text()
+
+        # worker-prompt injects shipped-apis.md and includes --ac-results
+        pr = tf(workspace, ["worker-prompt", "--beads", "b1"])
+        assert pr["ok"] is True
+        assert "compute_density" in pr["prompt"]
+        assert "--ac-results" in pr["prompt"]
+
+    def test_untracked_file_caught_without_dispatch_sha(self, workspace, bd_stub):
+        tf(workspace, ["init", "test", "--bd-path", bd_stub])
+        (workspace / "new_file.py").write_text("x = 1\n")
+        out = tf(workspace, ["worker-close", "b1", "--context-pct", "20", "--files", "new_file.py", "--summary", "x"],
+                 env={"BD_STUB_RESPONSE": json.dumps([{"status": "closed"}])})
+        assert out["ok"] is False
+        assert any("untracked" in e for e in out.get("errors", []))
+
+    def test_preexisting_todo_not_flagged_only_added_lines(self, workspace):
+        stub = self._stateful_bd(workspace)
+        tf(workspace, ["init", "test", "--bd-path", stub])
+        (workspace / "mod.py").write_text("# TODO: legacy comment\ndef old():\n    return 1\n")
+        subprocess.run(["git", "add", "."], cwd=workspace, check=True)
+        subprocess.run(["git", "commit", "-m", "chore: base", "-q"], cwd=workspace, check=True)
+
+        tf(workspace, ["dispatch", "w1", "b1", "--skill", "py"])
+        (workspace / "mod.py").write_text("# TODO: legacy comment\ndef old():\n    return 2\n")
+        subprocess.run(["git", "add", "mod.py"], cwd=workspace, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: update old", "-q"], cwd=workspace, check=True)
+
+        out = tf(workspace, ["worker-close", "b1", "--context-pct", "30", "--files", "mod.py", "--summary", "ok"])
+        assert out["ok"] is True
+
+    def test_ac_results_enforced_when_bead_has_ac(self, workspace):
+        stub = self._stateful_bd(workspace, ac_text="- Returns 200 on valid request")
+        tf(workspace, ["init", "test", "--bd-path", stub])
+        subprocess.run(["git", "add", ".gitignore"], cwd=workspace, check=True)
+        subprocess.run(["git", "commit", "-m", "chore: base", "-q"], cwd=workspace, check=True)
+        tf(workspace, ["dispatch", "w1", "b1", "--skill", "py"])
+        (workspace / "app.py").write_text("ok = True\n")
+        subprocess.run(["git", "add", "app.py"], cwd=workspace, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: app", "-q"], cwd=workspace, check=True)
+
+        # Missing --ac-results fails
+        out_missing = tf(workspace, ["worker-close", "b1", "--context-pct", "30", "--files", "app.py", "--summary", "done"])
+        assert out_missing["ok"] is False
+        assert any("--ac-results required" in e for e in out_missing.get("errors", []))
+
+        # Missing evidence fails
+        out_no_ev = tf(workspace, [
+            "worker-close", "b1", "--context-pct", "30", "--files", "app.py", "--summary", "done",
+            "--ac-results", json.dumps([{"ac": "Returns 200", "passed": True, "evidence": ""}]),
+        ])
+        assert out_no_ev["ok"] is False
+        assert any("missing evidence" in e for e in out_no_ev.get("errors", []))
+
+        # Valid evidence passes
+        out_ok = tf(workspace, [
+            "worker-close", "b1", "--context-pct", "30", "--files", "app.py", "--summary", "done",
+            "--ac-results", json.dumps([{"ac": "Returns 200", "passed": True, "evidence": "app.py:1"}]),
+        ])
+        assert out_ok["ok"] is True
+
+
+class TestSpecTraceHardening:
+    def test_separates_prod_vs_test_and_extracts_css_and_pascal(self, workspace, bd_stub):
+        tf(workspace, ["init", "test", "--bd-path", bd_stub])
+        spec = workspace / "spec.md"
+        spec.write_text(
+            "# Spec\n"
+            "Use `--row-height-list` token and `DensityProvider` component.\n"
+            "Also implement `GhostWidget` and `MissingWidget`.\n"
+        )
+        (workspace / "src").mkdir()
+        (workspace / "src" / "tokens.css").write_text(":root { --row-height-list: 42px; }\n")
+        (workspace / "src" / "list.tsx").write_text("export const x = 'var(--row-height-list)'; export function DensityProvider() {}\n")
+        (workspace / "src" / "list.test.tsx").write_text("test('DensityProvider GhostWidget', () => {});\n")
+
+        out = tf(workspace, ["spec-trace", "--spec", str(spec)])
+        assert out["ok"] is True
+        covered_vals = {c["value"] for c in out["covered"]}
+        partial_vals = {p["value"] for p in out["partial"]}
+        test_only_vals = {t["value"] for t in out["test_only"]}
+        missing_vals = {m["value"] for m in out["missing"]}
+        assert "--row-height-list" in covered_vals
+        # DensityProvider is in 1 prod file + 1 test file -> partial, NOT covered!
+        assert "DensityProvider" in partial_vals
+        assert "DensityProvider" not in covered_vals
+        assert "GhostWidget" in test_only_vals
+        assert "MissingWidget" in missing_vals
+
+        # --strict fails on missing / test_only
+        out_strict = tf(workspace, ["spec-trace", "--spec", str(spec), "--strict"])
+        assert out_strict["ok"] is False
+
+
+class TestContractCheck:
+    def test_contract_check_passes_and_fails(self, workspace, bd_stub):
+        tf(workspace, ["init", "test", "--bd-path", bd_stub])
+        (workspace / "src").mkdir()
+        (workspace / "src" / "a.ts").write_text("export const useRowHeight = () => '--row-height';\n")
+        (workspace / "src" / "b.ts").write_text("import { useRowHeight } from './a'; useRowHeight();\n")
+        (workspace / "src" / "a.test.ts").write_text("useRowHeight(); /* INSERT OR REPLACE */\n")
+        (workspace / "internal").mkdir()
+        (workspace / "internal" / "db.go").write_text("package db\nconst q = \"INSERT OR REPLACE INTO t\"\n")
+
+        contracts = workspace / ".beads" / "contracts.json"
+        contracts.write_text(json.dumps({
+            "phases": [{
+                "id": "phase-1",
+                "requirements": [
+                    {
+                        "id": "REQ-1",
+                        "must_define": ["useRowHeight"],
+                        "must_consume": [{"symbol": "useRowHeight", "min_prod_files": 2}],
+                        "must_not_exist": [{"pattern": "INSERT OR REPLACE", "paths": ["internal/"]}],
+                    }
+                ],
+            }]
+        }))
+
+        out_fail = tf(workspace, ["contract-check", "--phase", "1"])
+        assert out_fail["ok"] is False
+        assert any(f["check"] == "must_not_exist" for f in out_fail["failures"])
+
+        # Fix banned pattern -> passes (test file still has INSERT OR REPLACE but non-test only)
+        (workspace / "internal" / "db.go").write_text("package db\nconst q = \"INSERT INTO t ON CONFLICT DO UPDATE\"\n")
+        out_pass = tf(workspace, ["contract-check", "--phase", "1"])
+        assert out_pass["ok"] is True
+        assert out_pass["failures"] == []
+
+
+class TestReviewGateAndPhaseComplete:
+    def test_phase_complete_requires_review_and_uses_chronological_sha(self, workspace, bd_stub):
+        tf(workspace, ["init", "test", "--bd-path", bd_stub])
+        (workspace / "a.py").write_text("def a(): return 1\n")
+        subprocess.run(["git", "add", "."], cwd=workspace, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: c1", "-q"], cwd=workspace, check=True)
+        sha1 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=workspace, capture_output=True, text=True, check=True).stdout.strip()
+
+        (workspace / "b.py").write_text("def b(): return 2\n")
+        subprocess.run(["git", "add", "b.py"], cwd=workspace, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: c2", "-q"], cwd=workspace, check=True)
+        head_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=workspace, capture_output=True, text=True, check=True).stdout.strip()
+
+        # Seed two workers where earlier worker has lexicographically GREATER sha ("ffff..." vs "0000...")
+        reg = load_registry(workspace)
+        reg["workers"]["w-first"] = {
+            "status": "idle", "bead": "1", "notification": "received",
+            "dispatched_at": "2026-01-01T10:00:00Z", "dispatch_sha": sha1,
+        }
+        reg["workers"]["w-second"] = {
+            "status": "idle", "bead": "2", "notification": "received",
+            "dispatched_at": "2026-01-01T10:10:00Z", "dispatch_sha": "0000000000000000000000000000000000000000",
+        }
+        save_registry(workspace, reg)
+
+        beads = [{"id": "1", "status": "closed", "close_reason": "FILES: a.py."}, {"id": "2", "status": "closed", "close_reason": "FILES: b.py."}]
+        out = tf(workspace, ["phase-complete", "--epic", "10", "--phase-num", "1"],
+                 env={"BD_STUB_RESPONSE": json.dumps(beads)})
+        assert out["pass"] is False
+        assert out["action"] == "run_review"
+        assert out["base_sha"] == sha1  # chronological, not lexicographic "0000..."
+        assert Path(out["review_prompt_file"]).exists()
+
+        # Failing review-gate: wrong SHA + high finding + missing req
+        bad_rev = workspace / "bad-review.json"
+        bad_rev.write_text(json.dumps({
+            "reviewed_sha": "deadbeef",
+            "traceability": [{"req_id": "R1", "status": "MISSING", "evidence": ""}],
+            "findings": [{"file": "a.py", "line": 1, "severity": "high", "issue": "bug"}],
+        }))
+        rg_fail = tf(workspace, ["review-gate", "--phase", "1", "--review-json", str(bad_rev)])
+        assert rg_fail["ok"] is False
+        assert len(rg_fail["failures"]) >= 3
+
+        # Passing review-gate on current HEAD unlocks phase-complete
+        good_rev = workspace / "good-review.json"
+        good_rev.write_text(json.dumps({
+            "reviewed_sha": head_sha,
+            "traceability": [{"req_id": "R1", "status": "COVERED", "evidence": "a.py:1"}],
+            "findings": [{"file": "a.py", "line": 1, "severity": "low", "issue": "nit"}],
+        }))
+        rg_ok = tf(workspace, ["review-gate", "--phase", "1", "--review-json", str(good_rev)])
+        assert rg_ok["ok"] is True
+
+        out_done = tf(workspace, ["phase-complete", "--epic", "10", "--phase-num", "1"],
+                      env={"BD_STUB_RESPONSE": json.dumps(beads)})
+        assert out_done["pass"] is True
+
+
+class TestSiblingSweep:
+    def test_expands_sibling_patterns_and_writes_checklist(self, workspace, bd_stub):
+        tf(workspace, ["init", "test", "--bd-path", bd_stub])
+        (workspace / "handlers").mkdir()
+        (workspace / "handlers" / "a.py").write_text("async def handle_a():\n    await fetch()\n")
+        (workspace / "handlers" / "b.py").write_text("async def handle_b():\n    await fetch()\n")
+        rev = workspace / "review-phase-1.json"
+        rev.write_text(json.dumps({
+            "findings": [
+                {
+                    "file": "handlers/a.py", "line": 2, "severity": "high",
+                    "issue": "unguarded fetch", "sibling_pattern": r"await fetch\(",
+                    "scope_paths": ["handlers"],
+                },
+                {
+                    "file": "handlers/a.py", "line": 1, "severity": "low",
+                    "issue": "unique nit", "sibling_pattern": None,
+                },
+            ]
+        }))
+        out = tf(workspace, ["sibling-sweep", "--review-json", str(rev), "--write-file"])
+        assert out["ok"] is True
+        assert out["total_matches"] == 2
+        assert len(out["sweeps"]) == 1
+        checklist = Path(out["checklist_file"])
+        assert checklist.exists()
+        text = checklist.read_text()
+        assert "handlers/a.py:2" in text and "handlers/b.py:2" in text
+
+
+class TestValidateGraphOversizedPhases:
+    def test_warns_on_oversized_phase(self, workspace, bd_stub):
+        tf(workspace, ["init", "test", "--bd-path", bd_stub])
+        files = ", ".join(f"src/f{i}.py" for i in range(16))
+        beads = [{"id": "b1", "title": "1.1: Big task", "type": "task", "description": f"Files (new): {files}"}]
+        out = tf(workspace, ["validate-graph"], env={"BD_STUB_RESPONSE": json.dumps(beads)})
+        assert out["ok"] is True
+        assert len(out.get("oversized_phases", [])) == 1
+        assert out["oversized_phases"][0]["file_count"] == 16

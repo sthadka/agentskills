@@ -4,6 +4,7 @@
 All output is compact single-line JSON for token efficiency.
 """
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -22,6 +23,177 @@ BD_LIST_LIMIT = "500"
 STATUS_ACTIVE = "active"
 STATUS_IDLE = "idle"
 STATUS_RETIRED = "retired"
+STATUS_NEEDS_VERIFICATION = "needs_verification"
+
+_DEFAULT_TEST_PATTERNS = (
+    "*_test.*",
+    "*.test.*",
+    "*.spec.*",
+    "test_*.*",
+    "*/__tests__/*",
+    "*/tests/*",
+)
+_SKIP_WALK_DIRS = frozenset({
+    ".git", ".beads", "node_modules", ".venv", "venv",
+    "dist", "build", "__pycache__", "target", ".next",
+})
+_CODE_EXTENSIONS = frozenset({
+    ".py", ".rs", ".go", ".ts", ".tsx", ".js", ".jsx",
+    ".css", ".scss", ".html", ".svelte", ".vue", ".ex", ".exs",
+    ".java", ".kt", ".rb", ".c", ".cc", ".cpp", ".h", ".hpp", ".sh",
+})
+_PASCAL_IGNORE = frozenset({
+    "JSON", "HTTP", "HTTPS", "HTML", "YAML", "TOML", "UUID", "REST",
+    "CRUD", "ACID", "TODO", "FIXME", "HACK", "NOTE", "WARN", "INFO",
+    "TRUE", "FALSE", "NULL", "NONE", "HEAD", "SPEC", "PLAN", "README",
+    "UTF", "ASCII", "SQL", "CLI", "API", "URL", "URI", "EOF", "CSV",
+    "TSV", "XML", "DOM", "CSS", "SCSS", "SQLite", "Bash", "Python",
+    "TypeScript", "JavaScript", "Rust", "React", "Go", "Phase", "Task",
+    "Setup", "Summary", "Status", "Files", "Error", "Result", "Option",
+})
+
+
+def _is_test_file(path_str: str, extra_globs: Optional[list[str]] = None) -> bool:
+    """Language-agnostic test-file classifier."""
+    norm = path_str.replace("\\", "/")
+    base = norm.rsplit("/", 1)[-1]
+    patterns = list(_DEFAULT_TEST_PATTERNS) + (extra_globs or [])
+    for pat in patterns:
+        if fnmatch.fnmatch(base, pat) or fnmatch.fnmatch(norm, pat) or fnmatch.fnmatch(f"/{norm}", pat):
+            return True
+    return False
+
+
+def _git_head_sha() -> str:
+    """Return current HEAD commit SHA, or empty string if repo has no commits."""
+    r = _run("git rev-parse HEAD 2>/dev/null")
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def _find_worker_for_beads(reg: dict, bead_ids: list[str], explicit_worker: str = "") -> tuple[str, Optional[dict]]:
+    """Resolve worker name + entry via --worker, CLAUDE_AGENT_NAME, or bead ownership in registry."""
+    workers = reg.get("workers", {})
+    for candidate in (explicit_worker, os.environ.get("CLAUDE_AGENT_NAME", "")):
+        if candidate and candidate in workers:
+            return candidate, workers[candidate]
+    bid_set = set(bead_ids)
+    if not bid_set:
+        return "", None
+    # Pass 1: active worker owning any of these beads
+    for status_filter in (STATUS_ACTIVE, None):
+        for wname, w in workers.items():
+            if status_filter and w.get("status") != status_filter:
+                continue
+            wb = w.get("bead", "")
+            owned = set(wb) if isinstance(wb, list) else ({wb} if wb else set())
+            if owned & bid_set:
+                return wname, w
+    return "", None
+
+
+def _iter_project_files(
+    project_root: Path,
+    scope_paths: Optional[list[str]] = None,
+    extensions: Optional[frozenset[str]] = None,
+) -> list[tuple[Path, str]]:
+    """Walk project source files, skipping VCS/vendor/build dirs."""
+    roots: list[Path] = []
+    if scope_paths:
+        for sp in scope_paths:
+            p = Path(sp)
+            if not p.is_absolute():
+                p = project_root / p
+            if p.exists():
+                roots.append(p)
+    else:
+        roots.append(project_root)
+
+    results: list[tuple[Path, str]] = []
+    seen: set[Path] = set()
+    for root in roots:
+        if root.is_file():
+            resolved = root.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                try:
+                    rel = str(root.relative_to(project_root))
+                except ValueError:
+                    rel = str(root)
+                if extensions is None or root.suffix.lower() in extensions:
+                    results.append((root, rel))
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_WALK_DIRS)
+            for fname in sorted(filenames):
+                fpath = Path(dirpath) / fname
+                if extensions is not None and fpath.suffix.lower() not in extensions:
+                    continue
+                resolved = fpath.resolve()
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                try:
+                    rel = str(fpath.relative_to(project_root))
+                except ValueError:
+                    rel = str(fpath)
+                results.append((fpath, rel))
+    return results
+
+
+def _update_shipped_apis(ctx: Path, file_paths: list[str]) -> None:
+    """Update rolling shipped-apis.md with extracted exported signatures per file."""
+    if not file_paths:
+        return
+    new_sigs = _extract_signatures_from_files(file_paths)
+    if not new_sigs:
+        return
+    api_path = ctx / "shipped-apis.md"
+    existing_sections: dict[str, str] = {}
+    if api_path.exists():
+        text = api_path.read_text()
+        for m in re.finditer(r"(### `([^`]+)`\n```[\s\S]*?```)", text):
+            existing_sections[m.group(2)] = m.group(1)
+    for m in re.finditer(r"(### `([^`]+)`\n```[\s\S]*?```)", new_sigs):
+        existing_sections[m.group(2)] = m.group(1)
+    if not existing_sections:
+        return
+    body = "\n\n".join(existing_sections[k] for k in sorted(existing_sections))
+    api_path.write_text(f"# Shipped APIs (Current Plan)\n\n{body}\n")
+
+
+def _scan_added_lines_for_markers(files: list[str], dispatch_sha: str, pattern: str) -> list[str]:
+    """Scan only newly added diff lines for dead-code markers (returns file:line: text)."""
+    if not files:
+        return []
+    pathspec = " -- " + " ".join(shlex.quote(f) for f in files)
+    if dispatch_sha:
+        r = _run(f"git diff -U0 {shlex.quote(dispatch_sha)} HEAD{pathspec}")
+    elif _git_head_sha():
+        r = _run(f"git show -U0 --format= HEAD{pathspec}")
+    else:
+        r = subprocess.CompletedProcess("", 1, "", "")
+    if r.returncode != 0 or not r.stdout.strip():
+        return []
+    regex = re.compile(pattern)
+    hits: list[str] = []
+    cur_file = ""
+    cur_line = 0
+    for raw_line in r.stdout.splitlines():
+        if raw_line.startswith("+++ b/"):
+            cur_file = raw_line[6:]
+            continue
+        if raw_line.startswith("@@ "):
+            m = re.search(r"\+(\d+)", raw_line)
+            cur_line = int(m.group(1)) if m else 0
+            continue
+        if raw_line.startswith("+") and not raw_line.startswith("+++"):
+            code_line = raw_line[1:]
+            if regex.search(code_line):
+                hits.append(f"{cur_file}:{cur_line}: {code_line.strip()}")
+                if len(hits) >= 10:
+                    break
+            cur_line += 1
+    return hits
 
 # Notification status constants
 NOTIF_PENDING = "pending"
@@ -373,23 +545,31 @@ def cmd_worker_close(args: argparse.Namespace) -> None:
     """Worker calls this to validate and close a bead. Returns ok/errors."""
     rp = _registry_path()
     bd = _bd(rp)
+    ctx = _context_dir()
     errors = []
     warnings = []
 
-    # 1. Check uncommitted changes — diff against dispatch SHA if available
+    # Support --beads for batch close (multiple bead IDs)
+    extra_beads = getattr(args, "beads", "")
+    if extra_beads:
+        bead_ids = [b.strip() for b in extra_beads.split(",") if b.strip()]
+    else:
+        bead_ids = [args.bead_id] if args.bead_id else []
+
+    # 1. Resolve worker (via --worker, CLAUDE_AGENT_NAME, or bead ownership) & dispatch SHA
     dispatch_sha = ""
     pre_untracked: set[str] = set()
-    worker_name = os.environ.get("CLAUDE_AGENT_NAME", "")
+    worker_name = ""
     try:
         reg, _ = _load_registry(rp)
-        if worker_name and worker_name in reg.get("workers", {}):
-            w_entry = reg["workers"][worker_name]
+        worker_name, w_entry = _find_worker_for_beads(reg, bead_ids, getattr(args, "worker", "") or "")
+        if w_entry:
             dispatch_sha = w_entry.get("dispatch_sha", "")
             pre_untracked = set(w_entry.get("dispatch_untracked", []))
     except (OSError, json.JSONDecodeError, KeyError) as e:
         sys.stderr.write(f"tf.py warning: registry read in worker-close: {e}\n")
 
-    files = [f.strip() for f in args.files.split(",")] if args.files else []
+    files = [f.strip() for f in args.files.split(",") if f.strip()] if args.files else []
 
     if dispatch_sha:
         # Scope the diff to the worker's own declared files so a concurrent worker's
@@ -409,12 +589,16 @@ def cmd_worker_close(args: argparse.Namespace) -> None:
             errors.append(f"uncommitted: {','.join(sorted(uncommitted)[:5])}")
     elif files:
         for f in files:
-            r = _run(f"git diff --name-only -- {f}")
+            qf = shlex.quote(f)
+            r = _run(f"git diff --name-only -- {qf}")
             if r.stdout.strip():
                 errors.append(f"uncommitted changes: {f}")
-            r2 = _run(f"git diff --cached --name-only -- {f}")
+            r2 = _run(f"git diff --cached --name-only -- {qf}")
             if r2.stdout.strip():
                 errors.append(f"staged but uncommitted: {f}")
+            r3 = _run(f"git ls-files --others --exclude-standard -- {qf}")
+            if r3.stdout.strip():
+                errors.append(f"untracked uncommitted file: {f}")
     else:
         r = _run("git status --porcelain")
         modified = [
@@ -437,16 +621,19 @@ def cmd_worker_close(args: argparse.Namespace) -> None:
         if unmodified and len(unmodified) == len(files):
             warnings.append(f"no target files were modified: {','.join(unmodified[:5])}. If intentional, re-run with --force")
 
-    # Scan for dead-code markers (warnings only — does not block close)
+    # Scan newly added diff lines for dead-code markers (errors unless --allow-markers)
     if files:
-        pattern = r"#\[allow\(dead_code\)\]|# noqa: F841|// @ts-ignore|\bTODO\b|\bFIXME\b|\bHACK\b"
-        file_args = " ".join(shlex.quote(f) for f in files)
-        r = _run(f"grep -nE '{pattern}' {file_args}")
-        if r.stdout.strip():
-            for line in r.stdout.strip().split("\n")[:10]:
-                warnings.append(f"dead-code marker: {line.strip()}")
+        marker_pattern = r"#\[allow\(dead_code\)\]|# noqa: F841|// @ts-ignore|\bTODO\b|\bFIXME\b|\bHACK\b"
+        marker_hits = _scan_added_lines_for_markers(files, dispatch_sha, marker_pattern)
+        allow_markers = getattr(args, "allow_markers", False)
+        for hit in marker_hits:
+            msg_line = f"dead-code marker: {hit}"
+            if allow_markers:
+                warnings.append(msg_line)
+            else:
+                errors.append(msg_line)
 
-    # Validate AC results if provided — reject close if any AC failed
+    # Validate AC results if provided — reject close if any AC failed or lacks evidence
     ac_results_data = None
     ac_results_str = getattr(args, "ac_results", "")
     if ac_results_str:
@@ -455,10 +642,14 @@ def cmd_worker_close(args: argparse.Namespace) -> None:
             if not isinstance(ac_results_data, list):
                 errors.append("--ac-results must be a JSON array")
             else:
-                failed_acs = [r for r in ac_results_data if not r.get("passed", False)]
-                if failed_acs:
-                    for fa in failed_acs:
-                        errors.append(f"AC failed: {fa.get('ac', '?')} — {fa.get('evidence', 'no evidence')}")
+                for item in ac_results_data:
+                    if not isinstance(item, dict):
+                        errors.append("--ac-results items must be JSON objects")
+                        continue
+                    if not item.get("passed", False):
+                        errors.append(f"AC failed: {item.get('ac', '?')} — {item.get('evidence', 'no evidence')}")
+                    elif not str(item.get("evidence", "")).strip():
+                        errors.append(f"AC missing evidence: {item.get('ac', '?')}")
         except json.JSONDecodeError as e:
             errors.append(f"--ac-results invalid JSON: {e}")
 
@@ -473,16 +664,11 @@ def cmd_worker_close(args: argparse.Namespace) -> None:
         _out({"ok": False, "errors": [f"commit message contains task number: '{msg}'. Amend to remove 'Task N:' prefix"]})
         return
 
-    # Support --beads for batch close (multiple bead IDs)
-    extra_beads = getattr(args, "beads", "")
-    if extra_beads:
-        bead_ids = [b.strip() for b in extra_beads.split(",") if b.strip()]
-    else:
-        bead_ids = [args.bead_id] if args.bead_id else []
-
     if not bead_ids:
         _out({"ok": False, "errors": ["no bead IDs provided"]})
         return
+
+    no_ac = getattr(args, "no_ac", False)
 
     # 3–6. Close each bead
     closed_beads = []
@@ -502,10 +688,20 @@ def cmd_worker_close(args: argparse.Namespace) -> None:
             close_errors.append(f"{bid}: status is '{status}', expected 'in_progress'")
             continue
 
+        # Enforce --ac-results when bead defines acceptance criteria (unless --no-ac or --force)
+        if not ac_results_str and not no_ac and not force:
+            bead_ac = (bead.get("acceptance_criteria") or "").strip() or _extract_acceptance_criteria(bead.get("description", ""))
+            if bead_ac:
+                close_errors.append(
+                    f"{bid}: --ac-results required (bead has acceptance criteria); pass --no-ac only for trivial chores"
+                )
+                continue
+
         # 4. Build close reason
         summary = args.summary or "completed"
         files_str = args.files or ""
-        reason = f"SUMMARY: {summary}. FILES: {files_str}. CONTEXT: {args.context_pct}%"
+        ac_tag = f" AC_VERIFIED: {len(ac_results_data)}." if isinstance(ac_results_data, list) else ""
+        reason = f"SUMMARY: {summary}. FILES: {files_str}.{ac_tag} CONTEXT: {args.context_pct}%"
 
         # 5. Close bead
         r = _run(f'{bd} close {bid} --reason {shlex.quote(reason)} --json')
@@ -527,12 +723,21 @@ def cmd_worker_close(args: argparse.Namespace) -> None:
 
     try:
         reg, reg_path = _load_registry(rp)
-        _update_heartbeat(reg, reg_path, f"closed {','.join(b['id'] for b in closed_beads)}")
+        _update_heartbeat(reg, reg_path, f"closed {','.join(b['id'] for b in closed_beads)}", worker_name=worker_name or None)
         if worker_name and worker_name in reg.get("workers", {}):
             reg["workers"][worker_name]["closed_self"] = True
+            if isinstance(ac_results_data, list):
+                reg["workers"][worker_name]["ac_results"] = ac_results_data
             _save_registry(reg, reg_path)
     except (OSError, json.JSONDecodeError, KeyError) as e:
         sys.stderr.write(f"tf.py warning: registry update in worker-close: {e}\n")
+
+    # Keep rolling shipped-apis.md fresh for downstream sequential workers
+    if files and closed_beads:
+        try:
+            _update_shipped_apis(ctx, files)
+        except OSError as e:
+            sys.stderr.write(f"tf.py warning: shipped-apis update: {e}\n")
 
     if close_errors and not closed_beads:
         _out({"ok": False, "errors": close_errors})
@@ -546,7 +751,6 @@ def cmd_worker_close(args: argparse.Namespace) -> None:
     if warnings:
         result["warnings"] = warnings
     _out(result)
-
 
 def cmd_claim(args: argparse.Namespace) -> None:
     """Worker claims a bead — wraps bd update --status in_progress.
@@ -815,8 +1019,8 @@ def cmd_notify(args: argparse.Namespace) -> None:
             _save_registry(reg, rp)
 
     # Auto-close only if worker called worker-close (closed_self flag).
-    # If worker finished without calling worker-close, signal the orchestrator
-    # to inspect rather than silently masking a possible failure.
+    # If worker finished without calling worker-close, mark needs_verification
+    # and return ok:false so the orchestrator must inspect & explicitly verify.
     if result["bead_status"] == "in_progress":
         closed_self = worker.get("closed_self", False) if worker else False
         if closed_self:
@@ -825,8 +1029,12 @@ def cmd_notify(args: argparse.Namespace) -> None:
                 result["bead_status"] = "closed"
                 result["auto_closed"] = True
         else:
+            worker["status"] = STATUS_NEEDS_VERIFICATION
+            _save_registry(reg, rp)
+            result["ok"] = False
             result["auto_closed"] = False
-
+            result["action"] = "verify_and_close"
+            result["reason"] = "worker skipped worker-close"
     # Auto-close parent epic if all siblings are closed + auto-build verification
     if result["bead_status"] == "closed" and isinstance(bead, dict):
         parent_id = bead.get("parent", "")
@@ -858,6 +1066,10 @@ def cmd_notify(args: argparse.Namespace) -> None:
     gotcha_str = getattr(args, "gotcha", "") or ""
     if files_str:
         _write_context_update(bd, _context_dir(), bead, args.bead_id, args.worker, files_str, (args.summary or "")[:200], gotcha_str)
+        try:
+            _update_shipped_apis(_context_dir(), [f.strip() for f in files_str.split(",") if f.strip()])
+        except OSError:
+            pass
 
     _out(result)
 
@@ -1775,6 +1987,29 @@ def cmd_validate_graph(args: argparse.Namespace) -> None:
         else:
             result["plan_warning"] = f"plan file not found: {plan_path}"
 
+    # Warn if any phase (or flat bead set) declares more than max_files distinct source files
+    max_files = getattr(args, "max_files", 15) or 15
+    phase_files: dict[str, set[str]] = {}
+    for b in beads:
+        if (b.get("type") or b.get("issue_type") or "").lower() == "epic":
+            continue
+        bid = b.get("id", "")
+        desc = b.get("description", "") or ""
+        title = b.get("title", "") or ""
+        bfiles = _extract_files_from_description(desc)
+        if not bfiles:
+            continue
+        # Group by parent epic or phase prefix in title/key (e.g. "1.1" -> "phase-1")
+        m_phase = re.match(r"^(?:Task\s+)?(\d+)\.", title)
+        group_key = f"phase-{m_phase.group(1)}" if m_phase else (b.get("parent") or "all")
+        phase_files.setdefault(group_key, set()).update(bfiles)
+    oversized = [
+        {"phase": ph, "file_count": len(flist), "max_files": max_files}
+        for ph, flist in sorted(phase_files.items())
+        if len(flist) > max_files
+    ]
+    if oversized:
+        result["oversized_phases"] = oversized
     if suspects:
         result["hint"] = "review each chain; break false edges with `tf.py dep <blocker> <blocked> --remove`"
     _out(result)
@@ -2292,8 +2527,424 @@ def cmd_phase_summary(args: argparse.Namespace) -> None:
     _out({"ok": True, "phases": phases})
 
 
+def _evaluate_contracts(contracts_path: Path, phase_num: str = "", extra_test_globs: Optional[list[str]] = None) -> dict:
+    """Evaluate .beads/contracts.json against the working tree."""
+    if not contracts_path.exists():
+        return {"ok": True, "skipped": True, "reason": f"no contracts manifest at {contracts_path}"}
+    try:
+        manifest = json.loads(contracts_path.read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        return {"ok": False, "checked": 0, "failures": [{"error": f"invalid contracts.json: {e}"}]}
+
+    phases = manifest.get("phases", [])
+    if not isinstance(phases, list):
+        return {"ok": False, "checked": 0, "failures": [{"error": "contracts.json 'phases' must be a list"}]}
+
+    target_phases = []
+    if phase_num:
+        want = {str(phase_num).lower(), f"phase-{str(phase_num).lower()}", f"phase {str(phase_num).lower()}", "all"}
+        for ph in phases:
+            pid = str(ph.get("id", "")).lower()
+            if pid in want:
+                target_phases.append(ph)
+    else:
+        target_phases = phases
+
+    project_root = _beads_dir().parent
+    all_files = _iter_project_files(project_root, extensions=_CODE_EXTENSIONS)
+    file_cache: dict[str, str] = {}
+
+    def _read_cached(fpath: Path, rel: str) -> str:
+        if rel not in file_cache:
+            try:
+                file_cache[rel] = fpath.read_text(errors="replace")
+            except OSError:
+                file_cache[rel] = ""
+        return file_cache[rel]
+
+    def _matching_files(symbol: str, paths: Optional[list[str]] = None, non_test_only: bool = True, is_regex: bool = False) -> list[str]:
+        scoped = _iter_project_files(project_root, scope_paths=paths, extensions=_CODE_EXTENSIONS) if paths else all_files
+        pat = re.compile(symbol) if is_regex else None
+        hits: list[str] = []
+        for fpath, rel in scoped:
+            if non_test_only and _is_test_file(rel, extra_test_globs):
+                continue
+            text = _read_cached(fpath, rel)
+            if (pat.search(text) if pat else (symbol in text)):
+                hits.append(rel)
+        return hits
+
+    checked = 0
+    failures: list[dict] = []
+    for ph in target_phases:
+        pid = ph.get("id", "?")
+        for req in ph.get("requirements", []):
+            rid = req.get("id", "?")
+            # must_define
+            for sym in req.get("must_define", []):
+                checked += 1
+                hits = _matching_files(sym, non_test_only=True)
+                if not hits:
+                    failures.append({"phase": pid, "req": rid, "check": "must_define", "symbol": sym, "found_files": 0})
+            # must_consume / must_consume_in_non_test
+            consume_items = list(req.get("must_consume", [])) + list(req.get("must_consume_in_non_test", []))
+            for item in consume_items:
+                checked += 1
+                if isinstance(item, str):
+                    sym, min_f, paths = item, 2, None
+                else:
+                    sym = item.get("symbol", "")
+                    min_f = int(item.get("min_prod_files", item.get("min_files", 2)))
+                    paths = item.get("paths") or None
+                if not sym:
+                    continue
+                hits = _matching_files(sym, paths=paths, non_test_only=True)
+                if len(hits) < min_f:
+                    failures.append({
+                        "phase": pid, "req": rid, "check": "must_consume",
+                        "symbol": sym, "required_prod_files": min_f, "found_prod_files": len(hits),
+                        "files": hits[:5],
+                    })
+            # must_not_exist
+            for item in req.get("must_not_exist", []):
+                checked += 1
+                if isinstance(item, str):
+                    pattern, paths = item, None
+                else:
+                    pattern = item.get("pattern", "")
+                    paths = item.get("paths") or None
+                if not pattern:
+                    continue
+                try:
+                    hits = _matching_files(pattern, paths=paths, non_test_only=True, is_regex=True)
+                except re.error as e:
+                    failures.append({"phase": pid, "req": rid, "check": "must_not_exist", "pattern": pattern, "error": str(e)})
+                    continue
+                if hits:
+                    failures.append({
+                        "phase": pid, "req": rid, "check": "must_not_exist",
+                        "pattern": pattern, "files": hits[:5],
+                    })
+
+    return {"ok": len(failures) == 0, "checked": checked, "failures": failures}
+
+
+def cmd_contract_check(args: argparse.Namespace) -> None:
+    """Verify declarative code contracts in .beads/contracts.json."""
+    contracts_arg = getattr(args, "contracts", "") or ""
+    contracts_path = Path(contracts_arg) if contracts_arg else (_beads_dir() / "contracts.json")
+    extra_globs = [g.strip() for g in (getattr(args, "test_glob", "") or "").split(",") if g.strip()]
+    res = _evaluate_contracts(contracts_path, getattr(args, "phase_num", "") or "", extra_globs or None)
+    _out(res)
+    if not res.get("ok", False):
+        sys.exit(1)
+
+
+def cmd_review_gate(args: argparse.Namespace) -> None:
+    """Validate structured JSON report from a fresh-context phase reviewer."""
+    rp = _registry_path()
+    reg, reg_path = _load_registry(rp)
+    review_path = Path(args.review_json)
+    if not review_path.exists():
+        _out({"ok": False, "failures": [f"review JSON not found: {review_path}"]})
+        sys.exit(1)
+    try:
+        report = json.loads(review_path.read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        _out({"ok": False, "failures": [f"invalid review JSON: {e}"]})
+        sys.exit(1)
+
+    if not isinstance(report, dict):
+        _out({"ok": False, "failures": ["review JSON root must be an object"]})
+        sys.exit(1)
+
+    head_sha = _git_head_sha()
+    reviewed_sha = str(report.get("reviewed_sha", "")).strip()
+    failures: list[str] = []
+
+    if head_sha:
+        sha_matches = bool(reviewed_sha) and (
+            reviewed_sha == head_sha
+            or (len(reviewed_sha) >= 7 and head_sha.startswith(reviewed_sha))
+        )
+        if not sha_matches:
+            failures.append(f"reviewed_sha ({reviewed_sha or 'missing'}) does not match HEAD ({head_sha[:12]})")
+
+    traceability = report.get("traceability", [])
+    if not isinstance(traceability, list):
+        failures.append("'traceability' must be a list")
+        traceability = []
+    missing_reqs = []
+    partial_reqs = []
+    for t in traceability:
+        if not isinstance(t, dict):
+            continue
+        st = str(t.get("status", "")).upper()
+        rid = t.get("req_id", t.get("id", "?"))
+        if st == "MISSING":
+            missing_reqs.append(rid)
+        elif st == "PARTIAL":
+            partial_reqs.append(rid)
+    if missing_reqs:
+        failures.append(f"missing requirements: {', '.join(str(x) for x in missing_reqs)}")
+    if partial_reqs:
+        failures.append(f"partial requirements: {', '.join(str(x) for x in partial_reqs)}")
+
+    findings = report.get("findings", [])
+    if not isinstance(findings, list):
+        failures.append("'findings' must be a list")
+        findings = []
+    sev_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+    for f in findings:
+        if not isinstance(f, dict):
+            continue
+        sev = str(f.get("severity", "low")).lower()
+        if sev in sev_counts:
+            sev_counts[sev] += 1
+        else:
+            sev_counts["low"] += 1
+
+    max_medium = getattr(args, "max_medium", 2)
+    if sev_counts["critical"] > 0:
+        failures.append(f"{sev_counts['critical']} critical finding(s)")
+    if sev_counts["high"] > 0:
+        failures.append(f"{sev_counts['high']} high finding(s)")
+    if sev_counts["medium"] > max_medium:
+        failures.append(f"{sev_counts['medium']} medium finding(s) exceeds max {max_medium}")
+
+    passed = len(failures) == 0
+    phase_key = str(args.phase_num)
+    if passed:
+        phases_map = reg.setdefault("phases", {})
+        entry = phases_map.setdefault(phase_key, {})
+        entry["review_passed_sha"] = head_sha or "__no_commits__"
+        entry["review_json"] = str(review_path)
+        entry["reviewed_at"] = _now()
+        _save_registry(reg, reg_path)
+
+    _out({
+        "ok": passed,
+        "phase": phase_key,
+        "reviewed_sha": reviewed_sha,
+        "head_sha": head_sha,
+        "counts": {
+            **sev_counts,
+            "missing_reqs": len(missing_reqs),
+            "partial_reqs": len(partial_reqs),
+        },
+        "failures": failures,
+    })
+    if not passed:
+        sys.exit(1)
+
+
+def cmd_sibling_sweep(args: argparse.Namespace) -> None:
+    """Expand reviewer finding sibling_patterns across scope_paths into a fix checklist."""
+    review_path = Path(args.review_json)
+    if not review_path.exists():
+        _out({"ok": False, "error": f"review JSON not found: {review_path}"})
+        sys.exit(1)
+    try:
+        report = json.loads(review_path.read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        _out({"ok": False, "error": f"invalid review JSON: {e}"})
+        sys.exit(1)
+
+    findings = report.get("findings", []) if isinstance(report, dict) else []
+    project_root = _beads_dir().parent
+    max_per = getattr(args, "max_per_pattern", 50) or 50
+    sweeps: list[dict] = []
+    errors: list[str] = []
+    total_matches = 0
+
+    for idx, f in enumerate(findings):
+        if not isinstance(f, dict):
+            continue
+        pat_str = f.get("sibling_pattern")
+        if not pat_str or not isinstance(pat_str, str):
+            continue
+        try:
+            pat = re.compile(pat_str)
+        except re.error as e:
+            errors.append(f"finding[{idx}] invalid sibling_pattern '{pat_str}': {e}")
+            continue
+        scope_paths = f.get("scope_paths") or []
+        if isinstance(scope_paths, str):
+            scope_paths = [scope_paths]
+        files = _iter_project_files(project_root, scope_paths=scope_paths or None, extensions=_CODE_EXTENSIONS)
+        matches: list[dict] = []
+        truncated = False
+        for fpath, rel in files:
+            try:
+                lines = fpath.read_text(errors="replace").splitlines()
+            except OSError:
+                continue
+            for lno, line in enumerate(lines, 1):
+                if pat.search(line):
+                    matches.append({"file": rel, "line": lno, "text": line.strip()[:160]})
+                    if len(matches) >= max_per:
+                        truncated = True
+                        break
+            if truncated:
+                break
+        total_matches += len(matches)
+        sweeps.append({
+            "finding_index": idx,
+            "severity": f.get("severity", ""),
+            "issue": f.get("issue", ""),
+            "pattern": pat_str,
+            "scope_paths": scope_paths,
+            "matches": matches,
+            "truncated": truncated,
+        })
+
+    result: dict = {
+        "ok": len(errors) == 0,
+        "sweeps": sweeps,
+        "total_matches": total_matches,
+    }
+    if errors:
+        result["errors"] = errors
+
+    if getattr(args, "write_file", False):
+        ctx = _context_dir()
+        md_lines = ["# Sibling Sweep Checklist", ""]
+        for sw in sweeps:
+            md_lines.append(f"## [{sw['severity']}] {sw['issue']}")
+            md_lines.append(f"Pattern: `{sw['pattern']}` | Scope: {', '.join(sw['scope_paths']) or '(project root)'}")
+            md_lines.append("")
+            if sw["matches"]:
+                for m in sw["matches"]:
+                    md_lines.append(f"- [ ] `{m['file']}:{m['line']}` — `{m['text']}`")
+            else:
+                md_lines.append("- (no matches)")
+            if sw["truncated"]:
+                md_lines.append(f"- *(truncated at {max_per} matches)*")
+            md_lines.append("")
+        checklist_path = ctx / f"sibling-sweep-{review_path.stem}.md"
+        checklist_path.write_text("\n".join(md_lines))
+        result["checklist_file"] = str(checklist_path)
+
+    _out(result)
+
+
+def _earliest_phase_sha(phase_workers: list[dict]) -> str:
+    """Pick dispatch_sha of the chronologically earliest worker (by dispatched_at)."""
+    best_sha = ""
+    best_ts: Optional[datetime] = None
+    for pw in phase_workers:
+        sha = pw.get("dispatch_sha", "")
+        if not sha:
+            continue
+        ts_str = pw.get("dispatched_at", "")
+        if ts_str:
+            try:
+                ts = _parse_ts(ts_str)
+                if best_ts is None or ts < best_ts:
+                    best_ts = ts
+                    best_sha = sha
+                continue
+            except (ValueError, TypeError):
+                pass
+        if not best_sha:
+            best_sha = sha
+    return best_sha
+
+
+def _write_phase_review_prompt(
+    ctx: Path,
+    phase_num: str,
+    all_files: list[str],
+    earliest_sha: str,
+    head_sha: str,
+    beads: list[dict],
+) -> Path:
+    """Write a fresh-context review prompt referencing reviewer/SKILL.md and full git range."""
+    files_list = "\n".join(f"- `{f}`" for f in sorted(set(all_files))) if all_files else "- (none extracted)"
+    if earliest_sha and head_sha:
+        diff_range = f"{earliest_sha}..{head_sha}"
+        r_stat = _run(f"git diff --stat {shlex.quote(earliest_sha)} {shlex.quote(head_sha)}")
+    elif head_sha:
+        diff_range = f"HEAD~10..{head_sha}"
+        r_stat = _run("git diff --stat HEAD~10 HEAD 2>/dev/null || git show --stat HEAD")
+    else:
+        diff_range = "(no git commits)"
+        r_stat = subprocess.CompletedProcess("", 1, "", "")
+    diff_stat = r_stat.stdout.strip() if r_stat.returncode == 0 and r_stat.stdout.strip() else "(diff stat unavailable)"
+
+    beads_dir = _beads_dir()
+    spec_path = beads_dir / "spec.md"
+    contracts_path = beads_dir / "contracts.json"
+    review_out = ctx / f"review-phase-{phase_num}.json"
+
+    bead_ac_lines = []
+    for b in beads:
+        title = b.get("title", b.get("id", "?"))
+        ac = (b.get("acceptance_criteria") or "").strip() or _extract_acceptance_criteria(b.get("description", ""))
+        if ac:
+            bead_ac_lines.append(f"### {b.get('id', '?')}: {title}\n{ac}")
+    ac_block = "\n\n".join(bead_ac_lines) if bead_ac_lines else "(no explicit AC lines extracted — inspect bead descriptions)"
+
+    review_prompt = f"""# Fresh-Context Adversarial Code Review — Phase {phase_num}
+
+You are an independent read-only code reviewer with zero worker history. Assume bugs and dropped requirements exist until proven otherwise by reading the real files.
+
+## Diff Scope (Do NOT rely on summaries — read the actual files and `git diff {diff_range}`)
+- **Base SHA:** `{earliest_sha or '(none)'}`
+- **Head SHA:** `{head_sha or '(none)'}`
+- **Spec:** `{spec_path if spec_path.exists() else '(none in .beads/spec.md — check repo for spec.md)'}`
+- **Contracts:** `{contracts_path if contracts_path.exists() else '(none)'}`
+
+### Diff Stat
+```
+{diff_stat}
+```
+
+### Files Modified
+{files_list}
+
+## Phase Bead Acceptance Criteria
+{ac_block}
+
+## Review Protocol (Follow `reviewer/SKILL.md`)
+1. Read modified files and their direct callers/counterparts completely — do not stop at the first bug in a file.
+2. Separate **Spec Deviations** (missing/partial requirements, wrong identifiers/schemas) from **Code Quality** findings.
+3. Audit **two-sided seams** (parser↔serializer, token↔consumer, emitter↔listener, API↔client): verify real integration/seam tests exercise BOTH sides without mocking the counterpart.
+4. Audit **guard/suppression/rollback fixes** for negative-boundary tests (proving valid paths are NOT suppressed/overwritten).
+5. For every systemic/repeatable defect, emit a `sibling_pattern` regex and `scope_paths` so `tf.py sibling-sweep` finds every sibling site in one pass.
+
+## Required Output
+Write the structured report JSON to `{review_out}` with this exact schema:
+```json
+{{
+  "reviewed_sha": "{head_sha}",
+  "traceability": [
+    {{"req_id": "SPEC-1", "status": "COVERED|PARTIAL|MISSING", "evidence": "file:line"}}
+  ],
+  "findings": [
+    {{
+      "file": "path",
+      "line": 1,
+      "severity": "critical|high|medium|low",
+      "category": "spec_deviation|code_quality",
+      "issue": "expected vs actual",
+      "fix_suggestion": "how to fix",
+      "sibling_pattern": "regex or null",
+      "scope_paths": ["src/"]
+    }}
+  ],
+  "summary": "concise assessment"
+}}
+```
+After writing `{review_out}`, the orchestrator runs `python3 .beads/tf.py review-gate --phase {phase_num} --review-json {review_out}`.
+"""
+    review_file = ctx / f"review-prompt-phase-{phase_num}.md"
+    review_file.write_text(review_prompt)
+    return review_file
+
+
 def cmd_phase_complete(args: argparse.Namespace) -> None:
-    """Combined phase gate + smoke test + phase summary writer."""
+    """Combined phase gate + contract check + review gate + smoke test + phase summary writer."""
     rp = _registry_path()
     bd_bin = _bd(rp)
     reg, _ = _load_registry(rp)
@@ -2353,18 +3004,61 @@ def cmd_phase_complete(args: argparse.Namespace) -> None:
         _out({"pass": False, "blocking": blocking})
         return
 
-    # 2. Smoke test (if build cmd provided)
+    phase_num = args.phase_num or "1"
+
+    # 1b. Contract check (automatic when .beads/contracts.json exists, unless --skip-contracts)
+    if not getattr(args, "skip_contracts", False):
+        contracts_path = _beads_dir() / "contracts.json"
+        if contracts_path.exists():
+            c_res = _evaluate_contracts(contracts_path, phase_num)
+            if not c_res.get("ok", True):
+                _out({
+                    "pass": False,
+                    "action": "fix_contracts",
+                    "blocking": c_res.get("failures", []),
+                })
+                return
+
+    # 1c. Mandatory fresh-context review gate (default on; opt out with --skip-review)
+    head_sha = _git_head_sha()
+    phase_workers = [
+        w for w in reg.get("workers", {}).values()
+        if w.get("bead", "") in phase_bead_ids or (isinstance(w.get("bead"), list) and set(w["bead"]) & phase_bead_ids)
+    ]
+    earliest_sha = _earliest_phase_sha(phase_workers)
+    skip_review = getattr(args, "skip_review", False)
+    review_prompt_file = ""
+    if not skip_review:
+        phase_meta = reg.get("phases", {}).get(str(phase_num), {})
+        passed_sha = phase_meta.get("review_passed_sha", "")
+        expected_sha = head_sha or "__no_commits__"
+        if passed_sha != expected_sha:
+            review_file = _write_phase_review_prompt(ctx, phase_num, all_files, earliest_sha, head_sha, beads)
+            _out({
+                "pass": False,
+                "action": "run_review",
+                "review_prompt_file": str(review_file),
+                "base_sha": earliest_sha,
+                "head_sha": head_sha,
+                "reason": "fresh-context phase review required (run reviewer + tf.py review-gate, or pass --skip-review for non-code phases)",
+            })
+            return
+    elif getattr(args, "review", False) and all_files:
+        review_file = _write_phase_review_prompt(ctx, phase_num, all_files, earliest_sha, head_sha, beads)
+        review_prompt_file = str(review_file)
+
+    # 2. Smoke test (if build cmd provided or configured)
     build_status = "skip"
     build_output = ""
-    if args.build_cmd:
-        r = _run(args.build_cmd)
+    build_cmd = args.build_cmd or reg.get("build_cmd", "")
+    if build_cmd:
+        r = _run(build_cmd)
         build_status = "pass" if r.returncode == 0 else "fail"
         if r.returncode != 0:
             lines = r.stdout.strip().split("\n")
             build_output = "\n".join(lines[-20:])
 
     # 3. Write phase summary
-    phase_num = args.phase_num or "1"
     phase_file = f"phase-{phase_num}.md"
     files_list = "\n".join(f"- `{f}`" for f in sorted(set(all_files))) if all_files else "- (none extracted)"
     # Collect worker summaries for phase beads
@@ -2433,59 +3127,6 @@ def cmd_phase_complete(args: argparse.Namespace) -> None:
 
     (ctx / phase_file).write_text(phase_content)
 
-    # 6. Generate code review prompt if --review is set
-    review_prompt_file = ""
-    if getattr(args, "review", False) and all_files:
-        # Find the earliest dispatch SHA for this phase to get a full diff
-        phase_workers = [
-            w for w in reg.get("workers", {}).values()
-            if w.get("bead", "") in phase_bead_ids or (isinstance(w.get("bead"), list) and set(w["bead"]) & phase_bead_ids)
-        ]
-        earliest_sha = ""
-        for pw in phase_workers:
-            sha = pw.get("dispatch_sha", "")
-            if sha and (not earliest_sha or sha < earliest_sha):
-                earliest_sha = sha
-
-        diff_cmd = f"git diff {earliest_sha} HEAD" if earliest_sha else "git diff HEAD~10 HEAD"
-        r_diff = _run(diff_cmd)
-        diff_text = r_diff.stdout[:8000] if r_diff.returncode == 0 else "(diff unavailable)"
-
-        review_prompt = f"""# Code Review — Phase {phase_num}
-
-You are a code reviewer. Your job is to find bugs in the completed phase.
-
-## Files Modified
-{files_list}
-
-## Git Diff
-```
-{diff_text}
-```
-
-## Review Checklist
-1. Do function calls match function signatures across modules?
-2. Are error paths handled (missing DB, API errors, missing params)?
-3. Do features work end-to-end (trace from entry to output)?
-4. Platform-specific patterns that don't work on target platform?
-5. Null/empty-state issues (queries returning null instead of empty arrays)?
-6. Contract violations (preconditions not checked, postconditions not met)?
-
-## Return Format
-```json
-{{
-  "findings": [
-    {{"file": "path", "line": N, "severity": "high|medium|low", "issue": "description", "fix_suggestion": "how to fix"}}
-  ],
-  "summary": "overall assessment"
-}}
-```
-If no issues found, return {{"findings": [], "summary": "clean"}}
-"""
-        review_file = ctx / f"review-prompt-phase-{phase_num}.md"
-        review_file.write_text(review_prompt)
-        review_prompt_file = str(review_file)
-
     result: dict = {
         "pass": True,
         "build": build_status,
@@ -2497,7 +3138,6 @@ If no issues found, return {{"findings": [], "summary": "clean"}}
     if review_prompt_file:
         result["review_prompt_file"] = review_prompt_file
     _out(result)
-
 
 def cmd_worker_prompt(args: argparse.Namespace) -> None:
     """Assemble a complete worker prompt from template + context files + bead data."""
@@ -2560,6 +3200,20 @@ def cmd_worker_prompt(args: argparse.Namespace) -> None:
         if iface_section:
             phase_label = phase_file.stem.replace("-", " ").title()
             project_context += f"\n\n## {phase_label} — Key Interfaces\n\n{iface_section}"
+
+    # Include rolling shipped-apis.md from completed beads in current plan
+    shipped_apis = ctx / "shipped-apis.md"
+    if shipped_apis.exists():
+        try:
+            api_text = shipped_apis.read_text().strip()
+            if api_text:
+                if len(api_text) <= 4096 or inline_context:
+                    project_context += f"\n\n## Shipped APIs (Reuse Verbatim)\n\n{api_text}"
+                else:
+                    api_rel = f".beads/context-{ctx.name.removeprefix('context-')}/shipped-apis.md"
+                    project_context += f"\n\n## Shipped APIs (Reuse Verbatim)\n\n**Read `{api_rel}` before defining helpers or calling recently shipped symbols.**"
+        except OSError:
+            pass
 
     # Determine epic context — prefer file, fall back to parent bead description
     epic_context = "N/A"
@@ -2767,7 +3421,7 @@ Complete each in order — claim, implement, commit, close — before starting t
 1. Commit your changes: `git add <files> && git commit -m "feat: <description>"`
 2. Close the bead:
 ```bash
-python3 .beads/tf.py worker-close {bid} --context-pct <estimate 0-100> --files "<file1>,<file2>" --summary "<1-line summary of what you did>"
+python3 .beads/tf.py worker-close {bid} --ac-results '[{{"ac":"<criterion>","passed":true,"evidence":"<file:line or command output>"}}]' --context-pct <estimate 0-100> --files "<file1>,<file2>" --summary "<1-line summary of what you did>"
 ```
 3. Fix any errors `worker-close` reports. Done when it returns `ok: true`."""
 
@@ -3224,7 +3878,7 @@ After completing your review, output this JSON:
 
 
 def cmd_spec_trace(args: argparse.Namespace) -> None:
-    """Trace spec identifiers in the codebase — verify spec items are implemented."""
+    """Trace spec identifiers in the codebase — separate production vs test consumers."""
     spec_path = Path(args.spec)
     if not spec_path.exists():
         # No spec of record (e.g. bead-as-spec plans where contracts are inlined in
@@ -3241,13 +3895,21 @@ def cmd_spec_trace(args: argparse.Namespace) -> None:
         return
 
     spec_text = spec_path.read_text()
+    extra_globs = [g.strip() for g in (getattr(args, "test_glob", "") or "").split(",") if g.strip()]
+    strict = getattr(args, "strict", False)
 
     # Extract greppable identifiers from spec
     identifiers: list[dict] = []
 
-    # Flag names (--flag-name)
-    for m in re.finditer(r'`(--[\w-]+)`', spec_text):
-        identifiers.append({"type": "flag", "value": m.group(1), "raw": m.group(0)})
+    # Flags & CSS custom properties (`--flag-name` or `--row-height-list`)
+    for m in re.finditer(r'`(--[a-zA-Z0-9][\w-]+)`', spec_text):
+        identifiers.append({"type": "flag_or_css_var", "value": m.group(1), "raw": m.group(0)})
+
+    # Backticked PascalCase components/types/classes (`DensityProvider`, `UserStore`)
+    for m in re.finditer(r'`([A-Z][A-Za-z0-9]{2,})`', spec_text):
+        val = m.group(1)
+        if val not in _PASCAL_IGNORE and any(c.islower() for c in val):
+            identifiers.append({"type": "type_or_component", "value": val, "raw": m.group(0)})
 
     # Command names (multi-word like "store sub add")
     for m in re.finditer(r'`([\w-]+(?:\s+[\w-]+){1,3})`', spec_text):
@@ -3262,7 +3924,7 @@ def cmd_spec_trace(args: argparse.Namespace) -> None:
     # Function signatures (fn_name( or def fn_name)
     for m in re.finditer(r'\b([\w_]+)\s*\(', spec_text):
         name = m.group(1)
-        if len(name) > 3 and name[0].islower() and name not in ("the", "for", "and", "not", "this", "that", "with"):
+        if len(name) > 3 and name[0].islower() and name not in ("the", "for", "and", "not", "this", "that", "with", "from", "when", "into", "note"):
             identifiers.append({"type": "function", "value": name, "raw": m.group(0)})
 
     # Deduplicate by value
@@ -3273,37 +3935,63 @@ def cmd_spec_trace(args: argparse.Namespace) -> None:
             seen.add(ident["value"])
             unique_ids.append(ident)
 
-    # Grep codebase for each identifier
-    covered: list[dict] = []
-    missing: list[dict] = []
-    partial: list[dict] = []
-
     project_root = _beads_dir().parent
+    code_files = _iter_project_files(project_root, extensions=_CODE_EXTENSIONS)
+    file_contents: list[tuple[str, str, bool]] = []
+    for fpath, rel in code_files:
+        if rel.endswith("spec.md"):
+            continue
+        try:
+            text = fpath.read_text(errors="replace")
+        except OSError:
+            continue
+        file_contents.append((rel, text, _is_test_file(rel, extra_globs or None)))
+
+    covered: list[dict] = []
+    partial: list[dict] = []
+    test_only: list[dict] = []
+    missing: list[dict] = []
+
     for ident in unique_ids:
         value = ident["value"]
-        escaped = shlex.quote(value)
-        r = _run(f"grep -rl {escaped} {project_root} --include='*.py' --include='*.rs' --include='*.go' --include='*.ts' --include='*.tsx' --include='*.js' 2>/dev/null | head -5")
-        matches = [f for f in r.stdout.strip().split("\n") if f and not f.endswith("spec.md") and ".beads/" not in f]
-        if not matches:
-            # Try without quotes for flag names
-            if value.startswith("--"):
-                r2 = _run(f"grep -rl -- {escaped} {project_root} --include='*.py' --include='*.rs' --include='*.go' --include='*.ts' 2>/dev/null | head -5")
-                matches = [f for f in r2.stdout.strip().split("\n") if f and not f.endswith("spec.md") and ".beads/" not in f]
+        prod_matches: list[str] = []
+        test_matches: list[str] = []
+        for rel, text, is_test in file_contents:
+            if value in text:
+                if is_test:
+                    test_matches.append(rel)
+                else:
+                    prod_matches.append(rel)
 
-        if len(matches) >= 2:
-            covered.append({**ident, "files": matches[:3]})
-        elif len(matches) == 1:
-            partial.append({**ident, "files": matches})
+        if len(prod_matches) >= 2:
+            covered.append({**ident, "prod_files": prod_matches[:5], "test_files": test_matches[:3]})
+        elif len(prod_matches) == 1:
+            partial.append({**ident, "prod_files": prod_matches, "test_files": test_matches[:3]})
+        elif len(test_matches) > 0:
+            test_only.append({**ident, "test_files": test_matches[:3]})
         else:
             missing.append(ident)
 
-    _out({
-        "ok": True,
-        "covered": [{"type": c["type"], "value": c["value"]} for c in covered],
+    ok = not (strict and (len(missing) > 0 or len(test_only) > 0))
+    result: dict = {
+        "ok": ok,
+        "strict": strict,
+        "covered": [{"type": c["type"], "value": c["value"], "prod_files": c["prod_files"]} for c in covered],
+        "partial": [{"type": p["type"], "value": p["value"], "prod_files": p["prod_files"], "test_files": p["test_files"]} for p in partial],
+        "test_only": [{"type": t["type"], "value": t["value"], "test_files": t["test_files"]} for t in test_only],
         "missing": [{"type": m["type"], "value": m["value"]} for m in missing],
-        "partial": [{"type": p["type"], "value": p["value"]} for p in partial],
-        "counts": {"covered": len(covered), "missing": len(missing), "partial": len(partial)},
-    })
+        "counts": {
+            "covered": len(covered),
+            "partial": len(partial),
+            "test_only": len(test_only),
+            "missing": len(missing),
+        },
+    }
+    if getattr(args, "phase_num", ""):
+        result["phase"] = args.phase_num
+    _out(result)
+    if not ok:
+        sys.exit(1)
 
 
 def main() -> None:
@@ -3337,6 +4025,9 @@ def main() -> None:
     s.add_argument("--summary", default="")
     s.add_argument("--force", action="store_true", default=False)
     s.add_argument("--ac-results", default="", dest="ac_results")
+    s.add_argument("--worker", default="")
+    s.add_argument("--no-ac", action="store_true", default=False, dest="no_ac")
+    s.add_argument("--allow-markers", action="store_true", default=False, dest="allow_markers")
 
     # claim
     s = sub.add_parser("claim")
@@ -3457,6 +4148,7 @@ def main() -> None:
     # validate-graph (detect suspected sculptor over-linearization)
     s = sub.add_parser("validate-graph")
     s.add_argument("--plan", default="")
+    s.add_argument("--max-files", type=int, default=15, dest="max_files")
 
     # archive-context (byte-size-triggered context condensation)
     s = sub.add_parser("archive-context")
@@ -3491,6 +4183,8 @@ def main() -> None:
     s.add_argument("--build-cmd", default="", dest="build_cmd")
     s.add_argument("--phase-num", default="", dest="phase_num")
     s.add_argument("--review", action="store_true", default=False)
+    s.add_argument("--skip-review", action="store_true", default=False, dest="skip_review")
+    s.add_argument("--skip-contracts", action="store_true", default=False, dest="skip_contracts")
 
     # worker-prompt
     s = sub.add_parser("worker-prompt")
@@ -3512,6 +4206,26 @@ def main() -> None:
     s = sub.add_parser("spec-trace")
     s.add_argument("--spec", required=True)
     s.add_argument("--phase", default="", dest="phase_num")
+    s.add_argument("--strict", action="store_true", default=False)
+    s.add_argument("--test-glob", default="", dest="test_glob")
+
+    # contract-check
+    s = sub.add_parser("contract-check")
+    s.add_argument("--phase", default="", dest="phase_num")
+    s.add_argument("--contracts", default="")
+    s.add_argument("--test-glob", default="", dest="test_glob")
+
+    # review-gate
+    s = sub.add_parser("review-gate")
+    s.add_argument("--phase", required=True, dest="phase_num")
+    s.add_argument("--review-json", required=True, dest="review_json")
+    s.add_argument("--max-medium", type=int, default=2, dest="max_medium")
+
+    # sibling-sweep
+    s = sub.add_parser("sibling-sweep")
+    s.add_argument("--review-json", required=True, dest="review_json")
+    s.add_argument("--max-per-pattern", type=int, default=50, dest="max_per_pattern")
+    s.add_argument("--write-file", action="store_true", default=False, dest="write_file")
 
     # git-cleanup
     s = sub.add_parser("git-cleanup")
@@ -3568,6 +4282,9 @@ def main() -> None:
         "spec-trace": cmd_spec_trace,
         "git-cleanup": cmd_git_cleanup,
         "verify": cmd_verify,
+        "contract-check": cmd_contract_check,
+        "review-gate": cmd_review_gate,
+        "sibling-sweep": cmd_sibling_sweep,
     }
     cmds[args.cmd](args)
 
