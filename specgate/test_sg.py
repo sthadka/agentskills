@@ -773,3 +773,58 @@ class TestSharedWorktreeResilience:
             }],
         })
         assert sg(repo, ["validate-manifest", str(mp_ok)])[0] == 0
+
+    def test_plan_selection_flag_and_env_var_plus_concurrent_plan_warning(self, repo: Path):
+        """--plan and SPECGATE_PLAN isolate multiple plans in one checkout; init warns on concurrent active plans."""
+        mp_a = _write_manifest(repo, {
+            "phases": [{
+                "id": "p-a",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-A", "summary": "Plan A"}],
+            }]
+        }, rel=".specgate/plan-a/contracts.json")
+        mp_b = _write_manifest(repo, {
+            "phases": [{
+                "id": "p-b",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-B", "summary": "Plan B"}],
+            }]
+        }, rel=".specgate/plan-b/contracts.json")
+
+        code, init_a = sg(repo, ["init", "plan-a", "--manifest", str(mp_a)])
+        assert code == 0
+        assert init_a["concurrent_active_plans"] == []
+        assert sg(repo, ["start-phase", "p-a", "--plan", "plan-a"])[0] == 0
+
+        # Initializing plan-b while plan-a is unfinished warns and suggests git worktree / --plan
+        code, init_b = sg(repo, ["init", "plan-b", "--manifest", str(mp_b)])
+        assert code == 0
+        assert init_b["concurrent_active_plans"] == ["plan-a"]
+        assert any("git worktree" in w and "--plan plan-b" in w for w in init_b["warnings"])
+
+        # Even though .specgate/active-plan now points to plan-b, --plan (both positions) and SPECGATE_PLAN target plan-a
+        code, st_top = sg(repo, ["--plan", "plan-a", "status"])
+        assert code == 0
+        assert st_top["plan_name"] == "plan-a"
+        assert st_top["phases"][0]["id"] == "p-a"
+
+        code, st_sub = sg(repo, ["status", "--plan", "plan-a"])
+        assert code == 0
+        assert st_sub["plan_name"] == "plan-a"
+
+        env = dict(os.environ)
+        env["SPECGATE_PLAN"] = "plan-a"
+        code, st_env = sg(repo, ["status"], env=env)
+        assert code == 0
+        assert st_env["plan_name"] == "plan-a"
+
+        # Default without --plan/env still resolves active-plan (plan-b)
+        code, st_def = sg(repo, ["status"])
+        assert code == 0
+        assert st_def["plan_name"] == "plan-b"
+
+        # Subcommand operations work cleanly against plan-a via --plan
+        assert sg(repo, ["check-phase", "p-a", "--plan", "plan-a"])[0] == 0
+        code, pkt = sg(repo, ["review-packet", "p-a", "--plan", "plan-a"])
+        assert code == 0
+        assert "plan-a" in pkt["packet_file"]

@@ -138,6 +138,9 @@ When operating in a shared worktree containing unrelated uncommitted work from t
   - Files in `git diff <start_sha>..HEAD` or declared `counterpart_files` are **protected** and can NEVER be ignored if dirty.
   - Ignored untracked files cannot satisfy `must_define`/`must_consume_in_non_test`, and tracked ignored files are checked against `HEAD` rather than uncommitted working-tree bytes.
   - `review-packet` lists excluded unrelated dirty files under `Shared Worktree Context` so the fresh reviewer verifies the phase strictly against committed `HEAD`.
+- **Multiple SpecGate plans / parallel agents:**
+  - For two agents actively committing or running builds in parallel, use a separate `git worktree` per agent (`git worktree add ../<wt> -b <branch>`) so `HEAD`, builds, and `.specgate/` stay isolated. **Ask the user before creating/switching to a new worktree** (a fresh worktree puts commits on a separate branch outside the user's open directory and does not copy untracked `.env`/`.venv`/`node_modules`).
+  - When multiple SpecGate plans coexist in the same checkout, pass `--plan <plan-name>` (before or after the subcommand) or set `SPECGATE_PLAN=<plan-name>` so commands target `.specgate/<plan-name>/state.json` directly instead of fighting over `.specgate/active-plan`.
 
 ---
 

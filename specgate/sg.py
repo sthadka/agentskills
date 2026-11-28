@@ -117,8 +117,21 @@ def _specgate_root(root: Path) -> Path:
     return root / SPECGATE_DIR
 
 
+def _resolve_plan_name(args: argparse.Namespace | None = None) -> str:
+    if args is not None:
+        sub_plan = str(getattr(args, "sub_plan", "") or "").strip()
+        if sub_plan:
+            return sub_plan
+        top_plan = str(getattr(args, "top_plan", "") or "").strip()
+        if top_plan:
+            return top_plan
+    return os.environ.get("SPECGATE_PLAN", "").strip()
+
+
 def _active_state_path(root: Path, plan_name: str = "") -> Path:
     sg_dir = _specgate_root(root)
+    if not plan_name:
+        plan_name = os.environ.get("SPECGATE_PLAN", "").strip()
     if not plan_name:
         active = sg_dir / ACTIVE_PLAN_FILE
         if not active.exists():
@@ -136,12 +149,45 @@ def _load_state(root: Path, plan_name: str = "") -> tuple[dict[str, Any], Path]:
     return json.loads(sp.read_text()), sp
 
 
-def _save_state(state: dict[str, Any], path: Path) -> None:
+def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2) + "\n")
-    tmp.replace(path)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp"
+    try:
+        tmp.write_text(text)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
+
+def _save_state(state: dict[str, Any], path: Path) -> None:
+    _atomic_write_text(path, json.dumps(state, indent=2) + "\n")
+
+
+def _other_unfinished_plans(root: Path, exclude: str = "") -> list[str]:
+    sg_dir = _specgate_root(root)
+    if not sg_dir.is_dir():
+        return []
+    unfinished: list[str] = []
+    for child in sorted(sg_dir.iterdir()):
+        if not child.is_dir() or child.name == exclude:
+            continue
+        sp = child / STATE_FILE
+        if not sp.is_file():
+            continue
+        try:
+            data = json.loads(sp.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        phases = data.get("phases")
+        if isinstance(phases, dict) and any(
+            isinstance(ps, dict) and ps.get("status") != "closed" for ps in phases.values()
+        ):
+            unfinished.append(str(data.get("plan_name") or child.name))
+    return unfinished
 
 def _load_manifest(manifest_path: Path) -> dict[str, Any]:
     if not manifest_path.exists():
@@ -1077,9 +1123,17 @@ def cmd_init(args: argparse.Namespace) -> None:
         },
         "phases": phase_states,
     }
+    concurrent_plans = _other_unfinished_plans(root, exclude=args.plan_name)
+    if concurrent_plans:
+        warnings.append(
+            f"Other unfinished SpecGate plan(s) exist in this checkout: {concurrent_plans}. "
+            "For parallel agents making commits/builds, use a separate git worktree (ask the user before creating one); "
+            f"if staying in this checkout, pass `--plan {args.plan_name}` or set `SPECGATE_PLAN={args.plan_name}` on every sg.py command."
+        )
+
     state_path = plan_dir / STATE_FILE
     _save_state(state, state_path)
-    (sg_dir / ACTIVE_PLAN_FILE).write_text(args.plan_name + "\n")
+    _atomic_write_text(sg_dir / ACTIVE_PLAN_FILE, args.plan_name + "\n")
 
     _out({
         "ok": True,
@@ -1088,6 +1142,7 @@ def cmd_init(args: argparse.Namespace) -> None:
         "base_sha": base_sha,
         "baseline_dirty_files": sorted(baseline_dirty.keys()),
         "ignored_dirty_globs": init_ignore_dirty,
+        "concurrent_active_plans": concurrent_plans,
         "phases": list(phase_states.keys()),
         "thresholds": state["thresholds"],
         "warnings": warnings,
@@ -1096,7 +1151,7 @@ def cmd_init(args: argparse.Namespace) -> None:
 
 def cmd_start_phase(args: argparse.Namespace) -> None:
     root = _repo_root()
-    state, state_path = _load_state(root)
+    state, state_path = _load_state(root, _resolve_plan_name(args))
     manifest = _load_manifest(root / state["manifest"])
     idx, phase = _get_phase(manifest, args.phase_id)
 
@@ -1133,7 +1188,7 @@ def cmd_start_phase(args: argparse.Namespace) -> None:
 
 def cmd_check_phase(args: argparse.Namespace) -> None:
     root = _repo_root()
-    state, state_path = _load_state(root)
+    state, state_path = _load_state(root, _resolve_plan_name(args))
     manifest = _load_manifest(root / state["manifest"])
     _, phase = _get_phase(manifest, args.phase_id)
     pstate = state["phases"][args.phase_id]
@@ -1422,7 +1477,7 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
 
 def cmd_review_packet(args: argparse.Namespace) -> None:
     root = _repo_root()
-    state, state_path = _load_state(root)
+    state, state_path = _load_state(root, _resolve_plan_name(args))
     manifest = _load_manifest(root / state["manifest"])
     _, phase = _get_phase(manifest, args.phase_id)
     pstate = state["phases"][args.phase_id]
@@ -1643,7 +1698,7 @@ def _run_sibling_sweep(root: Path, findings: list[dict[str, Any]], test_globs: l
 
 def cmd_accept_review(args: argparse.Namespace) -> None:
     root = _repo_root()
-    state, state_path = _load_state(root)
+    state, state_path = _load_state(root, _resolve_plan_name(args))
     manifest = _load_manifest(root / state["manifest"])
     _, phase = _get_phase(manifest, args.phase_id)
     pstate = state["phases"][args.phase_id]
@@ -1772,7 +1827,7 @@ def cmd_sibling_sweep(args: argparse.Namespace) -> None:
 
 def cmd_ignore_dirty(args: argparse.Namespace) -> None:
     root = _repo_root()
-    state, state_path = _load_state(root)
+    state, state_path = _load_state(root, _resolve_plan_name(args))
     manifest = _load_manifest(root / state["manifest"])
 
     globs: list[str] = list(state.get("ignored_dirty_globs") or [])
@@ -1851,7 +1906,7 @@ def cmd_ignore_dirty(args: argparse.Namespace) -> None:
 
 def cmd_close_phase(args: argparse.Namespace) -> None:
     root = _repo_root()
-    state, state_path = _load_state(root)
+    state, state_path = _load_state(root, _resolve_plan_name(args))
     manifest = _load_manifest(root / state["manifest"])
     idx, phase = _get_phase(manifest, args.phase_id)
     pstate = state["phases"][args.phase_id]
@@ -1916,7 +1971,7 @@ def cmd_close_phase(args: argparse.Namespace) -> None:
 
 def cmd_status(args: argparse.Namespace) -> None:
     root = _repo_root()
-    state, _ = _load_state(root)
+    state, _ = _load_state(root, _resolve_plan_name(args))
     manifest = _load_manifest(root / state["manifest"])
     head = _head_sha(root)
 
@@ -1973,6 +2028,19 @@ def cmd_status(args: argparse.Namespace) -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser(prog="sg.py", description="SpecGate deterministic contract & review gate CLI")
+    p.add_argument(
+        "--plan",
+        default="",
+        dest="top_plan",
+        help="Target SpecGate plan name (overrides SPECGATE_PLAN env var and .specgate/active-plan)",
+    )
+    plan_parent = argparse.ArgumentParser(add_help=False)
+    plan_parent.add_argument(
+        "--plan",
+        default="",
+        dest="sub_plan",
+        help="Target SpecGate plan name (overrides SPECGATE_PLAN env var and .specgate/active-plan)",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("lint-plan", help="Lint a markdown plan with bundled STELite Vale rules (skips cleanly if vale is not on PATH)")
@@ -2002,10 +2070,10 @@ def main() -> None:
         help="Repo-relative path or glob for unrelated shared-worktree dirty files (repeatable)",
     )
 
-    s = sub.add_parser("start-phase", help="Start the next sequential phase")
+    s = sub.add_parser("start-phase", parents=[plan_parent], help="Start the next sequential phase")
     s.add_argument("phase_id")
 
-    s = sub.add_parser("check-phase", help="Run all hard-fail mechanical contract checks for a phase")
+    s = sub.add_parser("check-phase", parents=[plan_parent], help="Run all hard-fail mechanical contract checks for a phase")
     s.add_argument("phase_id")
     s.add_argument("--allow-markers", action="store_true", dest="allow_markers")
     s.add_argument("--skip-live", action="store_true", dest="skip_live")
@@ -2017,7 +2085,7 @@ def main() -> None:
         help="One-shot repo-relative path or glob for unrelated shared-worktree dirty files (repeatable)",
     )
 
-    s = sub.add_parser("review-packet", help="Generate a targeted fresh-context reviewer prompt composing with the reviewer skill")
+    s = sub.add_parser("review-packet", parents=[plan_parent], help="Generate a targeted fresh-context reviewer prompt composing with the reviewer skill")
     s.add_argument("phase_id")
     s.add_argument("--write-file", default="", dest="write_file")
     s.add_argument(
@@ -2028,7 +2096,7 @@ def main() -> None:
         help="One-shot repo-relative path or glob for unrelated shared-worktree dirty files (repeatable)",
     )
 
-    s = sub.add_parser("accept-review", help="Validate reviewer JSON against objective counts & emit sibling sweeps on failure")
+    s = sub.add_parser("accept-review", parents=[plan_parent], help="Validate reviewer JSON against objective counts & emit sibling sweeps on failure")
     s.add_argument("phase_id")
     s.add_argument("review_json")
 
@@ -2036,7 +2104,7 @@ def main() -> None:
     s.add_argument("review_json")
     s.add_argument("--root", default="")
 
-    s = sub.add_parser("close-phase", help="Close phase after mechanical + review gates pass at current HEAD")
+    s = sub.add_parser("close-phase", parents=[plan_parent], help="Close phase after mechanical + review gates pass at current HEAD")
     s.add_argument("phase_id")
     s.add_argument("--skip-review", action="store_true", dest="skip_review")
     s.add_argument(
@@ -2049,6 +2117,7 @@ def main() -> None:
 
     s = sub.add_parser(
         "ignore-dirty",
+        parents=[plan_parent],
         help="Manage persisted paths/globs for unrelated dirty files in a shared worktree (never overrides phase files)",
     )
     s.add_argument("patterns", nargs="*", help="Repo-relative paths or globs to add (or remove with --remove)")
@@ -2056,7 +2125,7 @@ def main() -> None:
     s.add_argument("--clear", action="store_true", help="Clear all persisted ignore-dirty patterns")
     s.add_argument("--list", action="store_true", dest="list_only", help="List persisted patterns and current dirty classification")
 
-    sub.add_parser("status", help="Show plan progress, SHA staleness, and next required action")
+    sub.add_parser("status", parents=[plan_parent], help="Show plan progress, SHA staleness, and next required action")
 
     args = p.parse_args()
     dispatch = {
