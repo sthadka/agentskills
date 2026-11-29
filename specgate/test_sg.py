@@ -428,7 +428,7 @@ class TestValePlanLint:
             "- The service should probably retry.\n"
             "- It updates the row when the state is cached and closed.\n"
             "- The handler needs to emit an event.\n"
-            "- This sentence intentionally exceeds thirty five distinct English words by adding extra prose clauses so that the bundled Vale occurrence check confirms compound requirements hiding multiple behaviors inside a single rambling paragraph trigger a warning during Step zero planning.\n"
+            "- This sentence intentionally exceeds fifty distinct English words by adding extra prose clauses and redundant technical explanations and additional filler phrases so that the bundled Vale occurrence check confirms compound requirements hiding multiple unrelated behaviors inside a single sprawling rambling paragraph still trigger a suggestion alert during Step zero planning before contract compilation runs.\n"
             "\n```ts\n// TODO: cleanly inside code fence must be ignored\n```\n"
         )
         code, out = sg(repo, ["lint-plan", "plan.md"])
@@ -828,3 +828,194 @@ class TestSharedWorktreeResilience:
         code, pkt = sg(repo, ["review-packet", "p-a", "--plan", "plan-a"])
         assert code == 0
         assert "plan-a" in pkt["packet_file"]
+
+
+class TestFeedbackImprovements:
+    def test_closed_phase_status_uses_end_sha_and_markdown_summary(self, repo: Path):
+        """Closed phases MUST keep mechanical_pass/review_pass=True after HEAD moves forward; --markdown emits table."""
+        _write_manifest(repo, {
+            "phases": [
+                {
+                    "id": "phase-1",
+                    "strict_gate_cmd": "true",
+                    "requirements": [{"id": "REQ-1", "summary": "First phase"}],
+                },
+                {
+                    "id": "phase-2",
+                    "strict_gate_cmd": "true",
+                    "requirements": [{"id": "REQ-2", "summary": "Second phase"}],
+                },
+            ]
+        })
+        assert sg(repo, ["init", "p", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "phase-1"])[0] == 0
+        (repo / "a.txt").write_text("v1\n")
+        _git(repo, "add", "a.txt")
+        _git(repo, "commit", "-q", "-m", "p1")
+        assert sg(repo, ["check-phase", "phase-1"])[0] == 0
+        code, pkt = sg(repo, ["review-packet", "phase-1"])
+        assert code == 0
+        rev = repo / pkt["expected_review_json"]
+        rev.write_text(json.dumps({
+            "phase_id": "phase-1",
+            "reviewed_sha": pkt["reviewed_sha"],
+            "score": 4.9,
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "a.txt:1"}],
+            "findings": [],
+            "summary": "Clean.",
+        }))
+        assert sg(repo, ["accept-review", "phase-1", str(rev)])[0] == 0
+        assert sg(repo, ["close-phase", "phase-1"])[0] == 0
+
+        # Advance HEAD in phase-2
+        assert sg(repo, ["start-phase", "phase-2"])[0] == 0
+        (repo / "b.txt").write_text("v2\n")
+        _git(repo, "add", "b.txt")
+        _git(repo, "commit", "-q", "-m", "p2")
+
+        code, st = sg(repo, ["status"])
+        assert code == 0
+        p1 = st["phases"][0]
+        assert p1["status"] == "closed"
+        assert p1["mechanical_pass"] is True
+        assert p1["review_pass"] is True
+        assert p1["end_sha"] == pkt["reviewed_sha"]
+
+        r_md = subprocess.run(
+            ["python3", str(SG_PY), "status", "--markdown"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+        )
+        assert r_md.returncode == 0
+        assert "| `phase-1` | closed |" in r_md.stdout
+        assert "| 4.9 |" in r_md.stdout
+
+    def test_init_excludes_specgate_in_git_info_exclude_and_worktree(self, repo: Path, tmp_path: Path):
+        """sg.py init adds .specgate/ to git info/exclude (worktree-safe) without touching .gitignore."""
+        mp = _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Demo"}],
+            }]
+        })
+        code, init_out = sg(repo, ["init", "demo", "--manifest", str(mp)])
+        assert code == 0
+        assert init_out["git_excluded"] is True
+        assert not (repo / ".gitignore").exists()
+        assert ".specgate/" not in _git(repo, "status", "--porcelain")
+
+        # Also works in a git worktree where .git is a file
+        wt = tmp_path / "wt-demo"
+        _git(repo, "worktree", "add", "-q", "-b", "wt-branch", str(wt))
+        mp_wt = _write_manifest(wt, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Demo"}],
+            }]
+        })
+        code_wt, init_wt = sg(wt, ["init", "wt-demo", "--manifest", str(mp_wt)])
+        assert code_wt == 0
+        assert init_wt["git_excluded"] is True
+        assert ".specgate/" not in _git(wt, "status", "--porcelain")
+
+    def test_compile_markdown_preserves_summary_min_occurrences_and_ignore_dirty(self, repo: Path):
+        plan = repo / "plan.md"
+        plan.write_text(
+            "# Full Plan\n"
+            "- Ignore-Dirty: `ui/pnpm-lock.yaml`, `notes.md`\n\n"
+            "## Phase p1: Core\n"
+            "- Mode: direct\n"
+            "- Gate: `true`\n"
+            "- Max-Files: 18\n\n"
+            "### REQ-1: Short title\n"
+            "- Summary: `Foo` MUST validate `Bar` before returning.\n"
+            "- Consume: `Foo` (>=1 file, min_occurrences: 3)\n"
+        )
+        code, out = sg(repo, ["compile-manifest", "plan.md", "--no-vale"])
+        assert code == 0
+        assert out["warnings"] == []  # 18 is within direct-phase cap
+        compiled = json.loads((repo / ".specgate/contracts.json").read_text())
+        assert compiled["ignore_dirty_globs"] == ["ui/pnpm-lock.yaml", "notes.md"]
+        req = compiled["phases"][0]["requirements"][0]
+        assert req["summary"] == "`Foo` MUST validate `Bar` before returning."
+        assert req["must_consume_in_non_test"][0]["min_occurrences"] == 3
+
+    def test_check_phase_dedupes_verify_cmd_and_detects_tool_dirty_churn(self, repo: Path):
+        """Identical verify_cmd runs once; files dirtied by gate command are caught immediately."""
+        counter = repo / ".specgate" / "count.txt"
+        counter.parent.mkdir(parents=True, exist_ok=True)
+        vcmd = f"python3 -c \"from pathlib import Path; p=Path('{counter}'); p.write_text(str(int(p.read_text())+1 if p.exists() else 1))\""
+        (repo / "lock.yaml").write_text("v1\n")
+        _git(repo, "add", "lock.yaml")
+        _git(repo, "commit", "-q", "-m", "add lockfile")
+
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "python3 -c \"from pathlib import Path; Path('lock.yaml').write_text('v2\\n')\"",
+                "requirements": [
+                    {"id": "REQ-1", "summary": "One", "verify_cmd": vcmd},
+                    {"id": "REQ-2", "summary": "Two", "verify_cmd": vcmd},
+                    {"id": "REQ-3", "summary": "Three", "verify_cmd": vcmd},
+                ],
+            }]
+        })
+        assert sg(repo, ["init", "dedupe", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        code, out = sg(repo, ["check-phase", "p1"])
+        assert code == 0
+        assert counter.read_text().strip() == "1"
+        assert "lock.yaml" in out["blocking_dirty_files"]
+        assert any(w.get("check") == "tool_dirty_churn" for w in out["warnings"])
+
+    def test_accept_review_failure_emits_blocking_findings_and_caps_inline_sweep(self, repo: Path):
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Guard calls"}],
+            }]
+        })
+        assert sg(repo, ["init", "sweep", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        (repo / "src").mkdir()
+        (repo / "src" / "a.ts").write_text("\n".join(f"commands.call{i}()" for i in range(8)) + "\n")
+        _git(repo, "add", "src/")
+        _git(repo, "commit", "-q", "-m", "add 8 calls")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        code, pkt = sg(repo, ["review-packet", "p1"])
+        assert code == 0
+        rev = repo / pkt["expected_review_json"]
+        rev.write_text(json.dumps({
+            "phase_id": "p1",
+            "reviewed_sha": pkt["reviewed_sha"],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "src/a.ts:1"}],
+            "findings": [{
+                "id": "F1",
+                "severity": "high",
+                "category": "bug",
+                "file": "src/a.ts:1",
+                "issue": "Unguarded command call",
+                "recommendation": "Guard all calls",
+                "sibling_pattern": r"commands\.call\d+\(",
+                "scope_paths": ["src/"],
+            }],
+            "summary": "High finding.",
+        }))
+        code, acc = sg(repo, ["accept-review", "p1", str(rev)])
+        assert code == 1
+        assert acc["blocking_findings"] == [{
+            "id": "F1",
+            "severity": "high",
+            "file": "src/a.ts:1",
+            "issue": "Unguarded command call",
+            "sibling_hits": 8,
+        }]
+        assert acc["sibling_sweep"][0]["match_count"] == 8
+        assert len(acc["sibling_sweep"][0]["matches"]) == 5
+        assert acc["sibling_sweep"][0]["matches_truncated"] is True
+        full_sweep = json.loads((repo / acc["sibling_sweep_file"]).read_text())
+        assert len(full_sweep[0]["matches"]) == 8

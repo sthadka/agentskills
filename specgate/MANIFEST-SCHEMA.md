@@ -15,6 +15,7 @@ python3 <skill-dir>/sg.py compile-manifest plan.md --out .specgate/contracts.jso
 ### Option A: Structured Markdown Sections in `plan.md`
 ```markdown
 # Design System & Review Convergence
+- Ignore-Dirty: `ui/pnpm-lock.yaml`
 
 ## Phase phase-1-tokens: Typography & Density Tokens
 - Mode: direct
@@ -23,6 +24,7 @@ python3 <skill-dir>/sg.py compile-manifest plan.md --out .specgate/contracts.jso
 - Max-Files: 15
 
 ### REQ-DENSITY: Row density tokens dynamically resize virtualized list & rail rows
+- Summary: `VirtualList` MUST compute row heights from `--row-height-list` via `useDensityRowHeight` without page reload.
 - Define: `--row-height-list`, `useDensityRowHeight`
 - Consume: `var(--row-height-list)` (>=1 file, regex), `useDensityRowHeight` (>=2 files)
 - Forbid: `fontSize.*\d+px` in `ui/src/theme/generate.ts`
@@ -54,7 +56,7 @@ Embed a fenced ```` ```specgate ```` JSON block anywhere in `plan.md`; `compile-
 | `id` | `string` | **Yes** | Unique slug (e.g. `"phase-1-core"`). |
 | `title` | `string` | Optional | Short human summary. |
 | `execution_mode` | `"direct" \| "swarm"` | Optional | Default `"direct"`. `"swarm"` is **rejected** unless `mechanical_oracle_cmd` is set. |
-| `max_files` | `integer` | Optional | Advisory blast-radius cap (default `15`). Exceeding it emits a **warning** (never a runtime hard block) surfaced in `review-packet`. |
+| `max_files` | `integer` | Optional | Advisory blast-radius cap (default `15`; recommended `10–12` single-layer, `15–18` full-stack vertical slices; warns above `18`). Exceeding it emits a **warning** (never a hard block) surfaced in `review-packet`. |
 | `strict_gate_cmd` | `string` | **Yes** | Full toolchain gate (strict typecheck + full linter + build + tests). Must exit `0`. |
 | `mechanical_oracle_cmd` | `string` | Required if `swarm` | Compiler/linter oracle failing until every file is migrated. |
 | `live_smoke_cmd` | `string` | Optional | Real-runtime smoke verification command (CLI / HTTP / headless browser). |
@@ -71,8 +73,12 @@ Embed a fenced ```` ```specgate ```` JSON block anywhere in `plan.md`; `compile-
 | `counterpart_files` | `string[]` | Optional | Files on the other half of a contract seam handed to the fresh `reviewer`. |
 | `counterparts` | `string[]` | Optional | Plain-text seam contracts the reviewer verifies against actual integration test assertions (no brittle test-name regexes). |
 | `negative_boundaries` | `string[]` | Optional | Plain-text `Do not ...` boundary rules the reviewer verifies are asserted in tests. |
-| `verify_cmd` | `string` | Optional | Targeted executable test/check command run by `sg.py check-phase`. |
+| `verify_cmd` | `string` | Optional | Targeted executable test/check command run by `sg.py check-phase`. Omit when `strict_gate_cmd` already runs the same test files (identical commands within a phase are deduplicated automatically). |
 
+### Common Patterns
+- **Multi-phase producer → consumer:** When Phase N builds a pure module (`commentTree.ts`) and Phase N+1 wires it into the app (`ActivityStream.tsx`), use `Consume: \`buildCommentTree\` (>=1 file, min_occurrences: 2)` in Phase N and `(>=2 files)` in Phase N+1.
+- **UI `live_smoke_cmd`:** Point `Live:` at a fast headless/HTTP check (e.g. `node scripts/smoke-ui.mjs` or `curl -sf http://localhost:5173/health`) so `check-phase` verifies the real rendered surface.
+- **Read-only toolchain gates:** Prefer read-only lockfile flags in `Gate:` (e.g. `pnpm --frozen-lockfile`) so checks never dirty `pnpm-lock.yaml`; list unavoidable tool churn in `Ignore-Dirty:`.
 ---
 
 ## Writing Unambiguous Requirements (STE-lite + RFC 2119)
@@ -84,7 +90,7 @@ Apply these rules to `summary`, `counterparts`, and `negative_boundaries` (and r
    - **`SHOULD` / `SHOULD NOT`**: Strong default — deviate only with an explicit documented rationale.
    - **`MAY`**: Truly optional — never blocks review if omitted.
 2. **Condition first, then action:** `"If PR A's request settles after switching to PR B, discard the response."`
-3. **One action per sentence (active voice, `<= 35` words):** Split compound behaviors into separate sentences or requirements.
+3. **One action per sentence (active voice, `<= 50` words):** Split compound behaviors into separate sentences or requirements.
 4. **Verbatim terms (no synonyms):** Reuse exact identifiers (`prId`, `GfmReadOnly`, `--row-height-list`) and consistent glossary nouns.
 5. **Ban vague adjectives/modals:** Never write `"cleanly"`, `"properly"`, `"appropriately"`, `"ideally"`, `"seamlessly"`, `"gracefully"`, `"robust"`, `"TBD"`, or `"TODO"`. State the observable result.
 

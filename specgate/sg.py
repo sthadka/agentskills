@@ -116,6 +116,32 @@ def _head_sha(root: Path) -> str:
 def _specgate_root(root: Path) -> Path:
     return root / SPECGATE_DIR
 
+def _ensure_git_info_exclude(root: Path, entry: str) -> bool:
+    """Idempotently add entry to local git info/exclude (worktree-safe; never touches .gitignore)."""
+    r = subprocess.run(
+        ["git", "rev-parse", "--git-path", "info/exclude"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0 or not r.stdout.strip():
+        return False
+    excl = Path(r.stdout.strip())
+    if not excl.is_absolute():
+        excl = root / excl
+    try:
+        excl.parent.mkdir(parents=True, exist_ok=True)
+        existing = excl.read_text().splitlines() if excl.exists() else []
+        if entry in (line.strip() for line in existing):
+            return True
+        prefix = "\n" if existing and existing[-1] != "" else ""
+        with excl.open("a", encoding="utf-8") as fh:
+            fh.write(f"{prefix}{entry}\n")
+        return True
+    except OSError:
+        return False
+
+
 
 def _resolve_plan_name(args: argparse.Namespace | None = None) -> str:
     if args is not None:
@@ -653,9 +679,9 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
     plan_name = title_m.group(1).strip() if title_m else default_name
 
     phases: list[dict[str, Any]] = []
+    ignore_dirty_globs: list[str] = []
     cur_phase: dict[str, Any] | None = None
     cur_req: dict[str, Any] | None = None
-
     phase_re = re.compile(r"^#{2,3}\s+Phase\s+([A-Za-z0-9._-]+)(?:\s*[:—-]\s*(.+))?$", re.IGNORECASE)
     req_heading_re = re.compile(r"^#{3,4}\s+([A-Z][A-Z0-9._-]+)\s*[:—-]\s*(.+)$")
     req_bullet_re = re.compile(r"^[-*]\s+\*\*([A-Z][A-Z0-9._-]+)\*\*\s*[:—-]\s*(.+)$")
@@ -680,8 +706,15 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
             continue
 
         if cur_phase is None:
+            kv_top = re.match(r"^(?:[-*]\s+)?(?:\*\*)?([A-Za-z][A-Za-z0-9_-]*)(?:\*\*)?\s*:\s*(.+)$", line)
+            if kv_top and kv_top.group(1).strip().lower() in ("ignore-dirty", "ignore_dirty", "ignore_dirty_globs"):
+                toks = _extract_backtick_tokens(kv_top.group(2)) or [
+                    v.strip() for v in kv_top.group(2).split(",") if v.strip()
+                ]
+                for t in toks:
+                    if t not in ignore_dirty_globs:
+                        ignore_dirty_globs.append(t)
             continue
-
         rm = req_heading_re.match(line) or req_bullet_re.match(line)
         if rm:
             cur_req = {
@@ -715,7 +748,9 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
                 if num_m:
                     cur_phase["max_files"] = int(num_m.group(0))
         else:
-            if key in ("define", "must-define", "must_define"):
+            if key == "summary":
+                cur_req["summary"] = val
+            elif key in ("define", "must-define", "must_define"):
                 toks = _extract_backtick_tokens(val) or [v.strip() for v in val.split(",") if v.strip()]
                 cur_req.setdefault("must_define", []).extend(toks)
             elif key in ("consume", "must-consume", "must_consume_in_non_test"):
@@ -726,7 +761,7 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
                         continue
                     sym = toks[0]
                     mf_m = re.search(r">=\s*(\d+)\s*file", part, re.IGNORECASE)
-                    mo_m = re.search(r">=\s*(\d+)\s*occ", part, re.IGNORECASE)
+                    mo_m = re.search(r"(?:>=\s*(\d+)\s*occ|min_occurrences\s*[:=]\s*(\d+))", part, re.IGNORECASE)
                     is_regex = bool(re.search(r"\bregex\b", part, re.IGNORECASE))
                     entry: dict[str, Any] = {}
                     if is_regex:
@@ -737,7 +772,7 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
                     if mf_m:
                         entry["min_files"] = int(mf_m.group(1))
                     if mo_m:
-                        entry["min_occurrences"] = int(mo_m.group(1))
+                        entry["min_occurrences"] = int(mo_m.group(1) or mo_m.group(2))
                     cur_req.setdefault("must_consume_in_non_test", []).append(entry)
             elif key in ("forbid", "ban", "must-not-exist", "must_not_exist"):
                 toks = _extract_backtick_tokens(val)
@@ -758,7 +793,10 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
                 toks = _extract_backtick_tokens(val)
                 cur_req["verify_cmd"] = toks[0] if toks else val
 
-    return {"name": plan_name, "phases": phases}
+    result: dict[str, Any] = {"name": plan_name, "phases": phases}
+    if ignore_dirty_globs:
+        result["ignore_dirty_globs"] = ignore_dirty_globs
+    return result
 
 
 # ── Manifest Validation ─────────────────────────────────────────
@@ -815,9 +853,9 @@ def validate_manifest_data(data: dict[str, Any]) -> tuple[list[str], list[str]]:
         max_files = ph.get("max_files", 15)
         if not isinstance(max_files, int) or max_files < 1:
             errors.append(f"{prefix}.max_files must be a positive integer.")
-        elif mode == "direct" and max_files > 15:
+        elif mode == "direct" and max_files > 18:
             warnings.append(
-                f"{prefix}: max_files={max_files} exceeds recommended direct-phase cap (15); consider splitting."
+                f"{prefix}: max_files={max_files} exceeds recommended direct-phase cap (18); consider splitting."
             )
 
         reqs = ph.get("requirements")
@@ -1131,6 +1169,8 @@ def cmd_init(args: argparse.Namespace) -> None:
             f"if staying in this checkout, pass `--plan {args.plan_name}` or set `SPECGATE_PLAN={args.plan_name}` on every sg.py command."
         )
 
+    git_excluded = _ensure_git_info_exclude(root, f"{SPECGATE_DIR}/")
+
     state_path = plan_dir / STATE_FILE
     _save_state(state, state_path)
     _atomic_write_text(sg_dir / ACTIVE_PLAN_FILE, args.plan_name + "\n")
@@ -1140,6 +1180,7 @@ def cmd_init(args: argparse.Namespace) -> None:
         "plan_name": args.plan_name,
         "state_path": str(state_path),
         "base_sha": base_sha,
+        "git_excluded": git_excluded,
         "baseline_dirty_files": sorted(baseline_dirty.keys()),
         "ignored_dirty_globs": init_ignore_dirty,
         "concurrent_active_plans": concurrent_plans,
@@ -1236,8 +1277,14 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
     checks: dict[str, Any] = {}
 
     # 1. Strict toolchain gate command
+    cmd_cache: dict[str, subprocess.CompletedProcess[str]] = {}
+
+    def _norm_cmd(cmd: str) -> str:
+        return " ".join(cmd.split())
+
     strict_cmd = phase["strict_gate_cmd"]
     r_strict = _run(strict_cmd, cwd=root)
+    cmd_cache[_norm_cmd(strict_cmd)] = r_strict
     checks["strict_gate"] = {
         "cmd": strict_cmd,
         "exit_code": r_strict.returncode,
@@ -1256,6 +1303,7 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
     oracle_cmd = str(phase.get("mechanical_oracle_cmd", "")).strip()
     if oracle_cmd:
         r_oracle = _run(oracle_cmd, cwd=root)
+        cmd_cache[_norm_cmd(oracle_cmd)] = r_oracle
         checks["mechanical_oracle"] = {
             "cmd": oracle_cmd,
             "exit_code": r_oracle.returncode,
@@ -1370,10 +1418,15 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
                     "hits": ban_hits,
                 })
 
-        # 6. Optional per-requirement executable verify_cmd
+        # 6. Optional per-requirement executable verify_cmd (deduplicated within phase)
         vcmd = str(req.get("verify_cmd", "")).strip()
         if vcmd:
-            rv = _run(vcmd, cwd=root)
+            norm_vcmd = _norm_cmd(vcmd)
+            if norm_vcmd in cmd_cache:
+                rv = cmd_cache[norm_vcmd]
+            else:
+                rv = _run(vcmd, cwd=root)
+                cmd_cache[norm_vcmd] = rv
             if rv.returncode != 0:
                 tail = (rv.stdout + "\n" + rv.stderr).strip().splitlines()[-12:]
                 req_failures.append(f"verify_cmd failed (exit {rv.returncode}): {vcmd}")
@@ -1446,11 +1499,30 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
                 "output_tail": "\n".join(tail),
             })
 
+    post_dirty_info = _classify_dirty_files(
+        root,
+        state,
+        manifest,
+        phase=phase,
+        pstate=pstate,
+        extra_ignore=getattr(args, "ignore_dirty", None),
+    )
+    newly_dirtied = sorted(set(post_dirty_info["blocking"]) - set(dirty_info["blocking"]))
+    if newly_dirtied:
+        warnings.append({
+            "check": "tool_dirty_churn",
+            "files": newly_dirtied[:10],
+            "message": (
+                f"Gate command modified working-tree file(s): {newly_dirtied[:5]}. "
+                "Use read-only tool flags (e.g. `pnpm --frozen-lockfile`) or add known churn to `Ignore-Dirty:` / `sg.py ignore-dirty`."
+            ),
+        })
+
     passed = len(failures) == 0
     head = _head_sha(root)
     pstate["mechanical_pass"] = passed
     pstate["checked_sha"] = head if passed else ""
-    pstate["checked_clean"] = passed and len(dirty_info["blocking"]) == 0
+    pstate["checked_clean"] = passed and len(post_dirty_info["blocking"]) == 0
     pstate["last_checked_at"] = _now()
     pstate["last_warnings"] = warnings
     if pstate.get("reviewed_sha") and pstate["reviewed_sha"] != head:
@@ -1464,8 +1536,8 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
             "head_sha": head,
             "changed_non_test_files": len(changed_prod_files),
             "changed_test_files": len(changed_test_files),
-            "blocking_dirty_files": dirty_info["blocking"],
-            "ignored_dirty_files": dirty_info["ignored"],
+            "blocking_dirty_files": post_dirty_info["blocking"],
+            "ignored_dirty_files": post_dirty_info["ignored"],
             "failure_count": len(failures),
             "failures": failures,
             "warnings": warnings,
@@ -1781,6 +1853,7 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
 
     test_globs = manifest.get("test_globs", DEFAULT_TEST_GLOBS)
     sibling_sweep: list[dict[str, Any]] = []
+    sweep_rel = ""
     if accepted:
         pstate["review_pass"] = True
         pstate["reviewed_sha"] = head
@@ -1791,6 +1864,7 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
         sibling_sweep = _run_sibling_sweep(root, findings, test_globs)
         sweep_path = state_path.parent / f"sibling-sweep-{args.phase_id}.json"
         sweep_path.write_text(json.dumps(sibling_sweep, indent=2) + "\n")
+        sweep_rel = os.path.relpath(sweep_path, root)
 
     _save_state(state, state_path)
 
@@ -1807,8 +1881,30 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
         "max_fix_cycles": max_fix_cycles,
     }
     if not accepted:
+        sweep_hits_by_id = {s.get("finding_id"): s.get("match_count", 0) for s in sibling_sweep}
+        blocking_findings = [
+            {
+                "id": fnd.get("id", "?"),
+                "severity": str(fnd.get("severity", "?")).lower(),
+                "file": fnd.get("file", ""),
+                "issue": str(fnd.get("issue", ""))[:160],
+                "sibling_hits": sweep_hits_by_id.get(fnd.get("id"), 0),
+            }
+            for fnd in findings
+            if str(fnd.get("severity", "")).lower() in ("critical", "high", "medium")
+        ]
+        preview_sweep = []
+        for item in sibling_sweep:
+            matches = item.get("matches", [])
+            entry = dict(item)
+            if len(matches) > 5:
+                entry["matches"] = matches[:5]
+                entry["matches_truncated"] = True
+            preview_sweep.append(entry)
         payload["escalate_to_user"] = pstate["fix_cycles"] > max_fix_cycles
-        payload["sibling_sweep"] = sibling_sweep
+        payload["blocking_findings"] = blocking_findings
+        payload["sibling_sweep_file"] = sweep_rel
+        payload["sibling_sweep"] = preview_sweep
     _out(payload, exit_code=0 if accepted else 1)
 
 
@@ -1987,17 +2083,22 @@ def cmd_status(args: argparse.Namespace) -> None:
 
     summary = []
     next_action = "All phases closed — ready for handoff."
+    req_counts = {ph["id"]: len(ph.get("requirements", [])) for ph in manifest.get("phases", [])}
     for pid, ps in state["phases"].items():
-        stale_mech = ps["mechanical_pass"] and ps.get("checked_sha") != head
-        stale_rev = ps["review_pass"] and ps.get("reviewed_sha") != head
+        target_sha = ps.get("end_sha") if ps["status"] == "closed" else head
+        stale_mech = ps["mechanical_pass"] and ps.get("checked_sha") != target_sha
+        stale_rev = ps["review_pass"] and ps.get("reviewed_sha") != target_sha
         summary.append({
             "id": pid,
             "status": ps["status"],
             "mode": ps.get("execution_mode", "direct"),
+            "start_sha": ps.get("start_sha", ""),
+            "end_sha": ps.get("end_sha", ""),
             "mechanical_pass": ps["mechanical_pass"] and not stale_mech,
             "review_pass": ps["review_pass"] and not stale_rev,
             "score": ps.get("last_score"),
             "fix_cycles": ps.get("fix_cycles", 0),
+            "requirements": req_counts.get(pid, 0),
             "warnings": len(ps.get("last_warnings") or []),
         })
         if next_action.startswith("All phases closed"):
@@ -2010,6 +2111,26 @@ def cmd_status(args: argparse.Namespace) -> None:
                     next_action = f"Run `sg.py review-packet {pid}`, run targeted `reviewer` skill, then `sg.py accept-review {pid} ...`"
                 else:
                     next_action = f"Run `sg.py close-phase {pid}`"
+
+    if getattr(args, "markdown", False):
+        lines = [
+            f"### SpecGate Summary — `{state['plan_name']}`",
+            "",
+            "| Phase | Status | Commits | Score | Fix Cycles | Reqs |",
+            "|---|---|---|---|---|---|",
+        ]
+        for row in summary:
+            s_sha = row["start_sha"][:7] if row["start_sha"] else "-"
+            e_sha = row["end_sha"][:7] if row["end_sha"] else ("HEAD" if row["status"] == "active" else "-")
+            commits = f"`{s_sha}..{e_sha}`" if row["start_sha"] else "-"
+            sc = f"{row['score']:.1f}" if isinstance(row["score"], (int, float)) else "-"
+            lines.append(
+                f"| `{row['id']}` | {row['status']} | {commits} | {sc} | {row['fix_cycles']} | {row['requirements']} |"
+            )
+        lines.append("")
+        lines.append(f"**Next:** {next_action}")
+        print("\n".join(lines))
+        return
 
     _out({
         "ok": True,
@@ -2125,7 +2246,8 @@ def main() -> None:
     s.add_argument("--clear", action="store_true", help="Clear all persisted ignore-dirty patterns")
     s.add_argument("--list", action="store_true", dest="list_only", help="List persisted patterns and current dirty classification")
 
-    sub.add_parser("status", parents=[plan_parent], help="Show plan progress, SHA staleness, and next required action")
+    s = sub.add_parser("status", parents=[plan_parent], help="Show plan progress, SHA staleness, and next required action")
+    s.add_argument("--markdown", action="store_true", help="Emit a PR-ready Markdown summary table instead of JSON")
 
     args = p.parse_args()
     dispatch = {

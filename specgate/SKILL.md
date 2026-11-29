@@ -44,14 +44,14 @@ flowchart TD
 
 ### Step 0: Scout, Clarify Plan (Optional Vale STELite), & Compile Contracts
 1. Read the spec/plan completely. If the codebase is unfamiliar, run parallel read-only `scout` agents to map files and callers first.
-2. Split the plan into sequential phases targeting `<= 15` modified production files per phase.
+2. Split the plan into sequential phases targeting `<= 15` modified production files per phase (up to `18` for full-stack vertical slices). Inspect `Makefile`, `package.json`, or `pyproject.toml` for required build tags (e.g. `-tags ...`), env vars, and read-only lockfile flags (e.g. `pnpm --frozen-lockfile`) before authoring `Gate:` commands.
 3. Rewrite ambiguous requirements in `plan.md` using **STE-lite + RFC 2119 normative keywords** BEFORE writing code:
    - **RFC 2119 severity scale:**
      - `MUST` / `MUST NOT` = hard contract blocker (violation fails review).
      - `SHOULD` / `SHOULD NOT` = default requirement (deviate only with documented reason).
      - `MAY` = optional (omission never fails review).
    - **Condition first, then action:** `"If PR switches while mutation is in flight, discard the late response."`
-   - **One behavior per sentence, active voice:** split compound sentences exceeding 35 words.
+   - **One behavior per sentence, active voice:** split compound sentences exceeding 50 words.
    - **Exact terms only:** use verbatim symbol, file, and domain names; do not swap synonyms.
    - **Observable criteria only:** never write `"cleanly"`, `"properly"`, `"appropriately"`, `"ideally"`, `"seamlessly"`, `"gracefully"`, `"robust"`, `"etc."`, `"TBD"`, or `"TODO"`.
 4. If `vale` is on `PATH`, run the bundled offline `STELite` linter (no `Packages =`, no `vale sync`; skips cleanly if `vale` is absent):
@@ -121,9 +121,9 @@ python3 .specgate/sg.py accept-review <phase-id> .specgate/<plan>/review-<phase-
 ### Step 6: Close Phase & Advance
 ```bash
 python3 .specgate/sg.py close-phase <phase-id>
-python3 .specgate/sg.py status
+python3 .specgate/sg.py status --markdown
 ```
-`close-phase` enforces `checked_sha == reviewed_sha == HEAD` and no uncommitted changes to phase or unacknowledged files, marks the phase `closed`, and unlocks `next_phase`.
+`close-phase` enforces `checked_sha == reviewed_sha == HEAD` and no uncommitted changes to phase or unacknowledged files, marks the phase `closed`, and unlocks `next_phase`. Use `sg.py status --markdown` for a PR-ready phase summary table.
 
 ### Shared Worktree Resilience (Unrelated Dirty Files)
 When operating in a shared worktree containing unrelated uncommitted work from the user or another agent:
