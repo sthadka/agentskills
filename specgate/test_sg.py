@@ -1019,3 +1019,133 @@ class TestFeedbackImprovements:
         assert acc["sibling_sweep"][0]["matches_truncated"] is True
         full_sweep = json.loads((repo / acc["sibling_sweep_file"]).read_text())
         assert len(full_sweep[0]["matches"]) == 8
+
+    def test_start_phase_emits_contract_checklist(self, repo: Path):
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{
+                    "id": "REQ-1",
+                    "summary": "Emit seam checklist upfront",
+                    "must_define": ["MySym"],
+                    "must_consume_in_non_test": [{"symbol": "MySym", "min_files": 2}],
+                    "must_not_exist": [{"pattern": "LegacyCall"}],
+                    "counterpart_files": ["src/a.ts", "src/b.ts"],
+                    "counterparts": ["a.ts and b.ts share schema"],
+                    "negative_boundaries": ["Do not mutate unrelated rows"],
+                }],
+            }]
+        })
+        assert sg(repo, ["init", "cl", "--manifest", ".specgate/contracts.json"])[0] == 0
+        code, out = sg(repo, ["start-phase", "p1"])
+        assert code == 0
+        assert len(out["checklist"]) == 1
+        item = out["checklist"][0]
+        assert item["id"] == "REQ-1"
+        assert item["must_define"] == ["MySym"]
+        assert item["must_not_exist"] == ["LegacyCall"]
+        assert item["counterpart_files"] == ["src/a.ts", "src/b.ts"]
+        assert item["negative_boundaries"] == ["Do not mutate unrelated rows"]
+
+    def test_check_phase_generic_error_excerpt_ignores_warning_flood_and_writes_log(self, repo: Path):
+        """Generic warning lines on stderr MUST NOT hide real stdout failures; full log saved on disk."""
+        fail_cmd = (
+            "python3 -c \""
+            "import sys; "
+            "print('--- FAIL: TestWidget (0.01s)'); "
+            "print('    widget_test.go:42: expected 2, got 1'); "
+            "print('FAIL\\tpkg/widget\\t0.02s'); "
+            "[print(f'tool: warning: benign line {i}', file=sys.stderr) for i in range(35)]; "
+            "sys.exit(1)\""
+        )
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": fail_cmd,
+                "requirements": [{"id": "REQ-1", "summary": "Test error excerpt"}],
+            }]
+        })
+        assert sg(repo, ["init", "errlog", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        code, out = sg(repo, ["check-phase", "p1"])
+        assert code == 1
+        f0 = out["failures"][0]
+        assert "--- FAIL: TestWidget" in f0["output_tail"]
+        assert "widget_test.go:42: expected 2, got 1" in f0["output_tail"]
+        assert "benign line 34" not in f0["output_tail"]
+        log_file = repo / f0["log_file"]
+        assert log_file.exists()
+        assert "benign line 34" in log_file.read_text()
+
+    def test_blast_radius_excludes_static_assets(self, repo: Path):
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "max_files": 2,
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Vendor fonts"}],
+            }]
+        })
+        assert sg(repo, ["init", "assets", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        (repo / "fonts").mkdir()
+        for i in range(5):
+            (repo / "fonts" / f"font-{i}.woff2").write_bytes(b"woff2")
+        (repo / "fonts" / "LICENSE").write_text("OFL\n")
+        (repo / "app.ts").write_text("export const x = 1;\n")
+        _git(repo, "add", "fonts/", "app.ts")
+        _git(repo, "commit", "-q", "-m", "add fonts and app.ts")
+        code, out = sg(repo, ["check-phase", "p1"])
+        assert code == 0
+        assert out["changed_non_test_files"] == 1
+        assert out["changed_asset_files"] == 6
+        assert out["checks"]["blast_radius"]["within_cap"] is True
+        assert not any(w.get("check") == "blast_radius" for w in out["warnings"])
+
+    def test_test_harness_notes_forbid_pattern_and_unprocessed_review_warning(self, repo: Path):
+        plan = repo / "plan.md"
+        plan.write_text(
+            "# Harness Plan\n"
+            "- Test-Harness: ui/src tests use lightweight MiniDom without jsdom\n\n"
+            "## Phase p1: Core\n"
+            "- Mode: direct\n"
+            "- Gate: `true`\n\n"
+            "### REQ-1: No stale filter\n"
+            "- Forbid-Pattern: `OLD_IDS\\.filter` in `src/`\n"
+        )
+        code, _ = sg(repo, ["compile-manifest", "plan.md", "--no-vale"])
+        assert code == 0
+        compiled = json.loads((repo / ".specgate/contracts.json").read_text())
+        assert compiled["test_harness_notes"] == ["ui/src tests use lightweight MiniDom without jsdom"]
+        assert compiled["phases"][0]["requirements"][0]["must_not_exist"][0]["pattern"] == r"OLD_IDS\.filter"
+
+        assert sg(repo, ["init", "hn", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        (repo / "src").mkdir()
+        (repo / "src" / "a.ts").write_text("export const ok = 1;\n")
+        _git(repo, "add", "src/")
+        _git(repo, "commit", "-q", "-m", "c1")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        code, pkt1 = sg(repo, ["review-packet", "p1"])
+        assert code == 0
+        pkt_text = (repo / pkt1["packet_file"]).read_text()
+        assert "## Test Harness Constraints" in pkt_text
+        assert "lightweight MiniDom without jsdom" in pkt_text
+
+        # Simulate reviewer writing report for c1, then agent committing c2 WITHOUT calling accept-review
+        rev = repo / pkt1["expected_review_json"]
+        rev.write_text(json.dumps({
+            "phase_id": "p1",
+            "reviewed_sha": pkt1["reviewed_sha"],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "src/a.ts:1"}],
+            "findings": [{"id": "F1", "severity": "high", "issue": "Bug", "file": "src/a.ts:1"}],
+            "summary": "Needs fix.",
+        }))
+        (repo / "src" / "a.ts").write_text("export const ok = 2;\n")
+        _git(repo, "add", "src/a.ts")
+        _git(repo, "commit", "-q", "-m", "c2")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        code, pkt2 = sg(repo, ["review-packet", "p1"])
+        assert code == 0
+        assert any(w.get("check") == "unprocessed_review" for w in pkt2["warnings"])

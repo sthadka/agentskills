@@ -44,7 +44,7 @@ flowchart TD
 
 ### Step 0: Scout, Clarify Plan (Optional Vale STELite), & Compile Contracts
 1. Read the spec/plan completely. If the codebase is unfamiliar, run parallel read-only `scout` agents to map files and callers first.
-2. Split the plan into sequential phases targeting `<= 15` modified production files per phase (up to `18` for full-stack vertical slices). Inspect `Makefile`, `package.json`, or `pyproject.toml` for required build tags (e.g. `-tags ...`), env vars, and read-only lockfile flags (e.g. `pnpm --frozen-lockfile`) before authoring `Gate:` commands.
+2. Split the plan into sequential phases targeting `<= 15` modified production files per phase (up to `18` for full-stack vertical slices; binary/static assets like fonts, images, `LICENSE`, and lockfiles are excluded from `max_files`). Inspect `Makefile`, `package.json`, or `pyproject.toml` for required build tags (e.g. `-tags ...`), env vars, and read-only lockfile flags (e.g. `pnpm --frozen-lockfile`), and order `Gate:` fast-checks-first (`typecheck && lint && unit tests && build`) so errors fail in seconds.
 3. Rewrite ambiguous requirements in `plan.md` using **STE-lite + RFC 2119 normative keywords** BEFORE writing code:
    - **RFC 2119 severity scale:**
      - `MUST` / `MUST NOT` = hard contract blocker (violation fails review).
@@ -74,12 +74,12 @@ python3 <skill-dir>/sg.py init <plan-name> \
 
 python3 .specgate/sg.py start-phase <phase-id>
 ```
-**Crash/compaction resume:** `.specgate/<plan-name>/state.json` persists `start_sha`, `checked_sha`, `reviewed_sha`, `end_sha`, and `fix_cycles` on disk. After any crash or compaction, run `python3 .specgate/sg.py status` to resume deterministically from the exact step — no Beads required (though you may optionally mirror one bead per phase if your repo tracks issues in `bd`).
+**Crash/compaction resume & checklist:** `start-phase` prints the phase's required seam, `Forbid`, and negative-boundary test checklist upfront. `.specgate/<plan-name>/state.json` persists `start_sha`, `checked_sha`, `reviewed_sha`, `end_sha`, and `fix_cycles` on disk — run `python3 .specgate/sg.py status` after any crash or compaction to resume deterministically (pass `--max-fix-cycles 3` at `init` for complex multi-layer phases).
 
 ### Step 2: Implement the Phase
 - **If `execution_mode: "direct"`:** Implement directly in the main session. Read both halves of every contract before editing. Write real seam + negative-boundary tests (never isolated mocks or static-markup-only tests for interactive flows).
 - **If `execution_mode: "swarm"`:** First land and enable `mechanical_oracle_cmd`, verify it flags every target file, then dispatch parallel workers on strictly disjoint files until the oracle exits `0`.
-- Commit the phase cleanly before requesting review.
+- Iterate with targeted local tests (or run `sg.py check-phase` on your uncommitted worktree) until green, then commit the phase cleanly before running `sg.py check-phase` + `sg.py review-packet`.
 
 ### Step 3: Run Hard-Fail Mechanical Gate
 ```bash

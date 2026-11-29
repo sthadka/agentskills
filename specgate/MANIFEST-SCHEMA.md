@@ -16,6 +16,7 @@ python3 <skill-dir>/sg.py compile-manifest plan.md --out .specgate/contracts.jso
 ```markdown
 # Design System & Review Convergence
 - Ignore-Dirty: `ui/pnpm-lock.yaml`
+- Test-Harness: `ui/src/**/*.test.tsx` runs under lightweight MiniDom (no jsdom `.click()` or `@types/node`)
 
 ## Phase phase-1-tokens: Typography & Density Tokens
 - Mode: direct
@@ -45,8 +46,10 @@ Embed a fenced ```` ```specgate ```` JSON block anywhere in `plan.md`; `compile-
 |---|---|---|---|
 | `name` | `string` | Optional | Human-readable plan title |
 | `test_globs` | `string[]` | Optional | Test file globs excluded from `must_define` & `must_consume_in_non_test`. Defaults cover `*_test.*`, `*.test.*`, `*.spec.*`, `test_*.*`, `*/test/*`, `*/tests/*`, `*/__tests__/*`, `*/testdata/*`, `*/fixtures/*`. |
+| `asset_globs` | `string[]` | Optional | Static/binary asset globs excluded from `blast_radius` (`max_files`). Defaults cover fonts (`.woff2`, `.ttf`), images (`.png`, `.svg`), `LICENSE*`, and lockfiles. |
 | `ignore_dirs` | `string[]` | Optional | Additional ignored directories merged with `.git`, `node_modules`, `dist`, `target`, `vendor`, `.venv`, etc. |
 | `ignore_dirty_globs` | `string[]` | Optional | Repo-relative paths or globs for known unrelated shared-worktree dirty files (catch-all wildcards like `*`/`**` rejected; never overrides phase diff or `counterpart_files`). |
+| `test_harness_notes` | `string[]` | Optional | Repo test-runner constraints (e.g. `MiniDom` vs `jsdom`, `@types/node` scope) rendered in `review-packet` under `Test Harness Constraints`. |
 | `dead_code_marker_regex` | `string` | Optional | Regex checked against newly added diff lines in non-test files (`""` disables). |
 | `phases` | `Phase[]` | **Yes** | Ordered sequential phases. |
 
@@ -78,7 +81,8 @@ Embed a fenced ```` ```specgate ```` JSON block anywhere in `plan.md`; `compile-
 ### Common Patterns
 - **Multi-phase producer → consumer:** When Phase N builds a pure module (`commentTree.ts`) and Phase N+1 wires it into the app (`ActivityStream.tsx`), use `Consume: \`buildCommentTree\` (>=1 file, min_occurrences: 2)` in Phase N and `(>=2 files)` in Phase N+1.
 - **UI `live_smoke_cmd`:** Point `Live:` at a fast headless/HTTP check (e.g. `node scripts/smoke-ui.mjs` or `curl -sf http://localhost:5173/health`) so `check-phase` verifies the real rendered surface.
-- **Read-only toolchain gates:** Prefer read-only lockfile flags in `Gate:` (e.g. `pnpm --frozen-lockfile`) so checks never dirty `pnpm-lock.yaml`; list unavoidable tool churn in `Ignore-Dirty:`.
+- **Read-only toolchain gates (fast-first):** Order `Gate:` fast-checks-first (`typecheck && lint && unit tests && build`) and prefer read-only lockfile flags (e.g. `pnpm --frozen-lockfile`) so checks fail fast and never dirty `pnpm-lock.yaml`.
+- **Union-extension / runtime-filter invariants:** Use `- Forbid:` (alias `- Forbid-Pattern:`) with a path scope (e.g. `- Forbid: \`ALL_COLUMN_IDS\.filter\` in \`ui/src/state/viewPrefs.ts\``) to catch stale allowlists deterministically before review.
 ---
 
 ## Writing Unambiguous Requirements (STE-lite + RFC 2119)

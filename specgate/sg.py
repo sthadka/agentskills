@@ -42,6 +42,43 @@ DEFAULT_TEST_GLOBS = [
     "*/fixtures/*",
 ]
 
+DEFAULT_ASSET_GLOBS = [
+    "*.woff",
+    "*.woff2",
+    "*.ttf",
+    "*.otf",
+    "*.eot",
+    "*.png",
+    "*.jpg",
+    "*.jpeg",
+    "*.gif",
+    "*.webp",
+    "*.ico",
+    "*.svg",
+    "*.pdf",
+    "*.mp4",
+    "*.mp3",
+    "*.wav",
+    "*.zip",
+    "*.tar",
+    "*.gz",
+    "LICENSE",
+    "LICENSE.*",
+    "COPYING",
+    "COPYING.*",
+    "*-lock.yaml",
+    "*-lock.json",
+    "*.lock",
+]
+
+GENERIC_ERROR_LINE_RE = re.compile(
+    r"(?:^|\s)(?:--- FAIL:|FAIL\b|FAILED\b|ERROR\b|error(?:\[[^\]]+\]|\s+TS\d+|\s*:)|AssertionError|SyntaxError|TypeError|ReferenceError|Traceback\b|panic:)"
+)
+GENERIC_WARNING_LINE_RE = re.compile(
+    r"^\s*(?:[A-Za-z0-9_./-]+:\s*)*warning(?:\[[^\]]+\])?:",
+    re.IGNORECASE,
+)
+
 DEFAULT_IGNORE_DIRS = {
     ".git",
     ".beads",
@@ -141,6 +178,48 @@ def _ensure_git_info_exclude(root: Path, entry: str) -> bool:
     except OSError:
         return False
 
+def _format_failure_output(
+    stdout: str,
+    stderr: str,
+    log_path: Path,
+    root: Path,
+    label: str,
+    max_lines: int = 20,
+) -> tuple[str, str]:
+    """Write full raw output to log_path and return a generic error-focused excerpt + relative log path."""
+    combined = (stdout + ("\n" if stdout and stderr else "") + stderr).strip()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(f"=== {label} ===\n{combined}\n\n")
+    log_rel = os.path.relpath(log_path, root)
+
+    lines = [ln for ln in combined.splitlines() if ln.strip()]
+    if not lines:
+        return "", log_rel
+
+    anchor = -1
+    for i, ln in enumerate(lines):
+        if GENERIC_WARNING_LINE_RE.match(ln):
+            continue
+        if GENERIC_ERROR_LINE_RE.search(ln):
+            anchor = i
+            break
+
+    if anchor >= 0:
+        start = max(0, anchor - 1)
+        excerpt: list[str] = []
+        for ln in lines[start:]:
+            if GENERIC_WARNING_LINE_RE.match(ln):
+                continue
+            excerpt.append(ln)
+            if len(excerpt) >= max_lines:
+                break
+        return "\n".join(excerpt), log_rel
+
+    non_warn = [ln for ln in lines if not GENERIC_WARNING_LINE_RE.match(ln)]
+    pool = non_warn if non_warn else lines
+    return "\n".join(pool[-max_lines:]), log_rel
+
 
 
 def _resolve_plan_name(args: argparse.Namespace | None = None) -> str:
@@ -234,6 +313,10 @@ def _is_test_file(rel_path: str, test_globs: list[str]) -> bool:
         if fnmatch.fnmatch(norm, pat) or fnmatch.fnmatch(name, pat):
             return True
     return False
+def _is_asset_file(rel_path: str, asset_globs: list[str]) -> bool:
+    return _is_test_file(rel_path, asset_globs)
+
+
 
 
 def _matches_any_glob(rel_path: str, globs: list[str]) -> bool:
@@ -680,6 +763,7 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
 
     phases: list[dict[str, Any]] = []
     ignore_dirty_globs: list[str] = []
+    test_harness_notes: list[str] = []
     cur_phase: dict[str, Any] | None = None
     cur_req: dict[str, Any] | None = None
     phase_re = re.compile(r"^#{2,3}\s+Phase\s+([A-Za-z0-9._-]+)(?:\s*[:—-]\s*(.+))?$", re.IGNORECASE)
@@ -707,13 +791,19 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
 
         if cur_phase is None:
             kv_top = re.match(r"^(?:[-*]\s+)?(?:\*\*)?([A-Za-z][A-Za-z0-9_-]*)(?:\*\*)?\s*:\s*(.+)$", line)
-            if kv_top and kv_top.group(1).strip().lower() in ("ignore-dirty", "ignore_dirty", "ignore_dirty_globs"):
-                toks = _extract_backtick_tokens(kv_top.group(2)) or [
-                    v.strip() for v in kv_top.group(2).split(",") if v.strip()
-                ]
-                for t in toks:
-                    if t not in ignore_dirty_globs:
-                        ignore_dirty_globs.append(t)
+            if kv_top:
+                top_key = kv_top.group(1).strip().lower()
+                top_val = kv_top.group(2).strip()
+                if top_key in ("ignore-dirty", "ignore_dirty", "ignore_dirty_globs"):
+                    toks = _extract_backtick_tokens(top_val) or [
+                        v.strip() for v in top_val.split(",") if v.strip()
+                    ]
+                    for t in toks:
+                        if t not in ignore_dirty_globs:
+                            ignore_dirty_globs.append(t)
+                elif top_key in ("test-harness", "test_harness", "test-harness-notes", "test_harness_notes"):
+                    if top_val and top_val not in test_harness_notes:
+                        test_harness_notes.append(top_val)
             continue
         rm = req_heading_re.match(line) or req_bullet_re.match(line)
         if rm:
@@ -774,7 +864,7 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
                     if mo_m:
                         entry["min_occurrences"] = int(mo_m.group(1) or mo_m.group(2))
                     cur_req.setdefault("must_consume_in_non_test", []).append(entry)
-            elif key in ("forbid", "ban", "must-not-exist", "must_not_exist"):
+            elif key in ("forbid", "forbid-pattern", "forbid_pattern", "ban", "must-not-exist", "must_not_exist"):
                 toks = _extract_backtick_tokens(val)
                 if toks:
                     ban: dict[str, Any] = {"pattern": toks[0]}
@@ -796,6 +886,8 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
     result: dict[str, Any] = {"name": plan_name, "phases": phases}
     if ignore_dirty_globs:
         result["ignore_dirty_globs"] = ignore_dirty_globs
+    if test_harness_notes:
+        result["test_harness_notes"] = test_harness_notes
     return result
 
 
@@ -1216,6 +1308,26 @@ def cmd_start_phase(args: argparse.Namespace) -> None:
     pstate["started_at"] = _now()
     _save_state(state, state_path)
 
+    checklist: list[dict[str, Any]] = []
+    for req in phase["requirements"]:
+        item: dict[str, Any] = {"id": req["id"], "summary": req["summary"]}
+        if req.get("must_define"):
+            item["must_define"] = req["must_define"]
+        if req.get("must_consume_in_non_test"):
+            item["must_consume"] = [
+                f"{c.get('consume_pattern') or c.get('symbol', '')} (>={c.get('min_files', 2)} file(s))"
+                for c in req["must_consume_in_non_test"]
+            ]
+        if req.get("must_not_exist"):
+            item["must_not_exist"] = [b["pattern"] for b in req["must_not_exist"]]
+        if req.get("counterpart_files"):
+            item["counterpart_files"] = req["counterpart_files"]
+        if req.get("counterparts"):
+            item["counterparts"] = req["counterparts"]
+        if req.get("negative_boundaries"):
+            item["negative_boundaries"] = req["negative_boundaries"]
+        checklist.append(item)
+
     _out({
         "ok": True,
         "phase": args.phase_id,
@@ -1224,6 +1336,7 @@ def cmd_start_phase(args: argparse.Namespace) -> None:
         "baseline_dirty_files": sorted((pstate.get("baseline_dirty") or {}).keys()),
         "max_files": phase.get("max_files", 15),
         "requirements": [r["id"] for r in phase["requirements"]],
+        "checklist": checklist,
     })
 
 
@@ -1275,6 +1388,9 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
     failures: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     checks: dict[str, Any] = {}
+    gate_log_path = state_path.parent / f"last-gate-{args.phase_id}.log"
+    if gate_log_path.exists():
+        gate_log_path.unlink()
 
     # 1. Strict toolchain gate command
     cmd_cache: dict[str, subprocess.CompletedProcess[str]] = {}
@@ -1291,12 +1407,15 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
         "passed": r_strict.returncode == 0,
     }
     if r_strict.returncode != 0:
-        tail = (r_strict.stdout + "\n" + r_strict.stderr).strip().splitlines()[-20:]
+        excerpt, log_rel = _format_failure_output(
+            r_strict.stdout, r_strict.stderr, gate_log_path, root, f"strict_gate: {strict_cmd}", max_lines=20
+        )
         failures.append({
             "check": "strict_gate",
             "cmd": strict_cmd,
             "exit_code": r_strict.returncode,
-            "output_tail": "\n".join(tail),
+            "output_tail": excerpt,
+            "log_file": log_rel,
         })
 
     # 2. Mechanical oracle command (mandatory for swarm mode, optional otherwise)
@@ -1310,19 +1429,28 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
             "passed": r_oracle.returncode == 0,
         }
         if r_oracle.returncode != 0:
-            tail = (r_oracle.stdout + "\n" + r_oracle.stderr).strip().splitlines()[-15:]
+            excerpt, log_rel = _format_failure_output(
+                r_oracle.stdout, r_oracle.stderr, gate_log_path, root, f"mechanical_oracle: {oracle_cmd}", max_lines=15
+            )
             failures.append({
                 "check": "mechanical_oracle",
                 "cmd": oracle_cmd,
                 "exit_code": r_oracle.returncode,
-                "output_tail": "\n".join(tail),
+                "output_tail": excerpt,
+                "log_file": log_rel,
             })
 
     # 3, 4, 5, 6. Per-requirement deterministic code invariants
+    asset_globs = manifest.get("asset_globs", DEFAULT_ASSET_GLOBS)
     start_sha = pstate.get("start_sha") or state.get("base_sha", "")
     changed_files = _changed_files_since(root, start_sha, ignore_working_tree=ignored_dirty_set)
-    changed_prod_files = [f for f in changed_files if not _is_test_file(f, test_globs)]
     changed_test_files = [f for f in changed_files if _is_test_file(f, test_globs)]
+    changed_asset_files = [
+        f for f in changed_files if not _is_test_file(f, test_globs) and _is_asset_file(f, asset_globs)
+    ]
+    changed_prod_files = [
+        f for f in changed_files if not _is_test_file(f, test_globs) and not _is_asset_file(f, asset_globs)
+    ]
     req_results: list[dict[str, Any]] = []
     for req in phase["requirements"]:
         rid = req["id"]
@@ -1428,14 +1556,17 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
                 rv = _run(vcmd, cwd=root)
                 cmd_cache[norm_vcmd] = rv
             if rv.returncode != 0:
-                tail = (rv.stdout + "\n" + rv.stderr).strip().splitlines()[-12:]
+                excerpt, log_rel = _format_failure_output(
+                    rv.stdout, rv.stderr, gate_log_path, root, f"req_verify_cmd ({rid}): {vcmd}", max_lines=12
+                )
                 req_failures.append(f"verify_cmd failed (exit {rv.returncode}): {vcmd}")
                 failures.append({
                     "check": "req_verify_cmd",
                     "req_id": rid,
                     "cmd": vcmd,
                     "exit_code": rv.returncode,
-                    "output_tail": "\n".join(tail),
+                    "output_tail": excerpt,
+                    "log_file": log_rel,
                 })
 
         req_results.append({
@@ -1451,6 +1582,7 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
     over_cap = len(changed_prod_files) > max_files
     checks["blast_radius"] = {
         "changed_non_test_files": len(changed_prod_files),
+        "changed_asset_files": len(changed_asset_files),
         "max_files": max_files,
         "within_cap": not over_cap,
     }
@@ -1491,12 +1623,15 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
             "passed": r_live.returncode == 0,
         }
         if r_live.returncode != 0:
-            tail = (r_live.stdout + "\n" + r_live.stderr).strip().splitlines()[-15:]
+            excerpt, log_rel = _format_failure_output(
+                r_live.stdout, r_live.stderr, gate_log_path, root, f"live_smoke: {live_cmd}", max_lines=15
+            )
             failures.append({
                 "check": "live_smoke",
                 "cmd": live_cmd,
                 "exit_code": r_live.returncode,
-                "output_tail": "\n".join(tail),
+                "output_tail": excerpt,
+                "log_file": log_rel,
             })
 
     post_dirty_info = _classify_dirty_files(
@@ -1535,6 +1670,7 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
             "phase": args.phase_id,
             "head_sha": head,
             "changed_non_test_files": len(changed_prod_files),
+            "changed_asset_files": len(changed_asset_files),
             "changed_test_files": len(changed_test_files),
             "blocking_dirty_files": post_dirty_info["blocking"],
             "ignored_dirty_files": post_dirty_info["ignored"],
@@ -1598,9 +1734,25 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
     start_sha = pstate.get("start_sha") or state.get("base_sha", "")
     changed = _committed_changed_files(root, start_sha)
     thresholds = state["thresholds"]
-    phase_warnings = pstate.get("last_warnings") or []
+    phase_warnings = list(pstate.get("last_warnings") or [])
 
     review_out_path = state_path.parent / f"review-{args.phase_id}.json"
+    if review_out_path.exists():
+        try:
+            prev_rev = json.loads(review_out_path.read_text())
+            prev_sha = str(prev_rev.get("reviewed_sha", "")).strip()
+            if prev_sha and prev_sha != head and prev_sha != pstate.get("last_processed_review_sha", ""):
+                phase_warnings.append({
+                    "check": "unprocessed_review",
+                    "previous_reviewed_sha": prev_sha,
+                    "message": (
+                        f"Unprocessed review report exists for earlier SHA {prev_sha[:10]} "
+                        f"({os.path.relpath(review_out_path, root)}). Run `sg.py accept-review` after each review "
+                        "so fix_cycles and sibling sweeps are recorded accurately."
+                    ),
+                })
+        except (OSError, json.JSONDecodeError):
+            pass
     req_lines: list[str] = []
     for req in phase["requirements"]:
         req_lines.append(f"- **`{req['id']}`**: {req['summary']}")
@@ -1641,6 +1793,13 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
             + "\n".join(wt_lines)
             + "\n"
         )
+    harness_notes = manifest.get("test_harness_notes") or []
+    harness_block = ""
+    if isinstance(harness_notes, list) and harness_notes:
+        hlines = [f"- {note}" for note in harness_notes if str(note).strip()]
+        if hlines:
+            harness_block = "\n## Test Harness Constraints\n" + "\n".join(hlines) + "\n"
+
     prompt = f"""# Targeted Fresh-Context Adversarial Review — Phase `{args.phase_id}`
 
 You are an **independent, read-only adversarial code reviewer** with ZERO prior implementation context. Assume the phase implementation has spec gaps, seam bugs, or missing negative tests until proven otherwise by code and tests.
@@ -1664,7 +1823,7 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
    - Write each `recommendation` as short active-voice imperatives naming exact symbols and any counterpart file that must stay aligned; add a `Do not ...` guardrail if a naive fix risks a regression.
    - Include `sibling_pattern` and `scope_paths` on every non-unique finding so `sg.py accept-review` sweeps all sibling sites in the module.
 6. **Objective pass gate (no float score gating):** Phase passes ONLY if `critical == 0`, `high == 0`, `medium <= {thresholds['max_medium']}`, `untraced == 0`, and `100%` of phase requirements are `PASS` in `traceability`. Optional `score` is telemetry only.
-{warn_block}{shared_wt_block}
+{warn_block}{harness_block}{shared_wt_block}
 ## Phase Requirements to Trace (EVERY ID must appear in `traceability`)
 {chr(10).join(req_lines)}
 
@@ -1850,7 +2009,7 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
     if score is not None:
         pstate["last_score"] = score
     pstate["last_reviewed_at"] = _now()
-
+    pstate["last_processed_review_sha"] = head
     test_globs = manifest.get("test_globs", DEFAULT_TEST_GLOBS)
     sibling_sweep: list[dict[str, Any]] = []
     sweep_rel = ""
