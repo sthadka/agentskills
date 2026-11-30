@@ -100,7 +100,7 @@ DEFAULT_IGNORE_DIRS = {
 }
 
 DEFAULT_DEAD_CODE_MARKER_RE = (
-    r"#\[allow\(dead_code\)\]|# noqa:\s*F841|//\s*@ts-ignore\b|\bTODO\b|\bFIXME\b|\bHACK\b"
+    r"#\[allow\(dead_code\)\]|# noqa:\s*F841|//\s*@ts-ignore\b|\bTODO\b|\bFIXME\b|\bHACK\b|(?:^|[;{]\s*)\bvoid\s+[A-Za-z_$]\w*\s*;"
 )
 
 VALID_EXEC_MODES = ("direct", "swarm")
@@ -1971,7 +1971,7 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
                 for np in prior_non_pass:
                     dlines.append(f"  - `{np.get('req_id', '?')}` ({np.get('status', '?')}): {np.get('evidence', '')}")
             dlines.append(
-                "- Focus deep inspection on the delta diff + interacting `counterpart_files` rather than re-auditing unchanged files from scratch; still trace EVERY phase requirement ID in `traceability`."
+                "- Focus deep inspection on the delta diff + interacting `counterpart_files` rather than re-auditing unchanged files from scratch; on unchanged lines outside the delta, raise new findings ONLY for `critical`/`high` correctness or security defects (do not churn on stylistic/medium opinions). Still trace EVERY phase requirement ID in `traceability`."
             )
             delta_block = "\n## Fix-Cycle Delta Context\n" + "\n".join(dlines) + "\n"
     prompt = f"""# Targeted Fresh-Context Adversarial Review — Phase `{args.phase_id}`

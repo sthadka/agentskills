@@ -1341,3 +1341,30 @@ class TestFeedbackImprovements:
         # --force-cycle unblocks after user approval
         code_force, _ = sg(repo, ["review-packet", "p1", "--force-cycle"])
         assert code_force == 0
+
+    def test_dead_code_marker_catches_bare_void_var_without_false_positives(self, repo: Path):
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "No hollow void var silencers"}],
+            }]
+        })
+        assert sg(repo, ["init", "voidchk", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        # Valid uses: void asyncFn(); void 0; type T = void;
+        (repo / "ok.ts").write_text(
+            "type T = void;\n"
+            "export function run(fn: () => Promise<void>) { void fn(); return void 0; }\n"
+        )
+        _git(repo, "add", "ok.ts")
+        _git(repo, "commit", "-q", "-m", "valid void uses")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+
+        # Hollow unused-variable silencer: void clampedTopPaths;
+        (repo / "bad.ts").write_text("export function f(x: number) { void x; }\n")
+        _git(repo, "add", "bad.ts")
+        _git(repo, "commit", "-q", "-m", "add hollow void x")
+        code, out = sg(repo, ["check-phase", "p1"])
+        assert code == 1
+        assert any(f["check"] == "dead_code_markers" for f in out["failures"])
