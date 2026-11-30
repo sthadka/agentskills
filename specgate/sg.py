@@ -225,6 +225,27 @@ def _format_failure_output(
     non_warn = [ln for ln, cln in zip(raw_lines, clean_lines) if not GENERIC_WARNING_LINE_RE.match(cln)]
     pool = non_warn if non_warn else raw_lines
     return "\n".join(pool[-max_lines:]), log_rel
+def _finding_file_path(raw_file: str) -> str:
+    text = str(raw_file or "").strip()
+    if not text:
+        return ""
+    return _norm_rel_path(text.split(":", 1)[0])
+
+
+def _record_finding_file_history(pstate: dict[str, Any], findings: list[dict[str, Any]]) -> list[str]:
+    counts = dict(pstate.get("finding_file_counts") or {})
+    seen_this_cycle: set[str] = set()
+    for fnd in findings:
+        if str(fnd.get("severity", "")).lower() not in ("critical", "high", "medium"):
+            continue
+        fpath = _finding_file_path(fnd.get("file", ""))
+        if fpath and fpath not in seen_this_cycle:
+            seen_this_cycle.add(fpath)
+            counts[fpath] = int(counts.get(fpath, 0)) + 1
+    pstate["finding_file_counts"] = counts
+    return sorted(f for f, cnt in counts.items() if cnt >= 2)
+
+
 
 
 
@@ -1747,18 +1768,82 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
         try:
             prev_rev = json.loads(review_out_path.read_text())
             prev_sha = str(prev_rev.get("reviewed_sha", "")).strip()
-            if prev_sha and prev_sha != head and prev_sha != pstate.get("last_processed_review_sha", ""):
+            if prev_sha and prev_sha != pstate.get("last_processed_review_sha", ""):
+                if prev_sha == head:
+                    _fail(
+                        f"Unprocessed review report exists for current HEAD ({head[:10]}). "
+                        f"Run `sg.py accept-review {args.phase_id} {os.path.relpath(review_out_path, root)}` first.",
+                        exit_code=1,
+                    )
+                # Auto-ingest skipped review from an earlier SHA so fix_cycles, repeat_files, and delta context stay accurate.
+                prev_findings = prev_rev.get("findings") if isinstance(prev_rev.get("findings"), list) else []
+                prev_trace = prev_rev.get("traceability") if isinstance(prev_rev.get("traceability"), list) else []
+                pstate["fix_cycles"] = int(pstate.get("fix_cycles", 0)) + 1
+                pstate["last_processed_review_sha"] = prev_sha
+                pstate["last_review_findings"] = [
+                    {
+                        "id": fnd.get("id", "?"),
+                        "severity": str(fnd.get("severity", "?")).lower(),
+                        "file": fnd.get("file", ""),
+                        "issue": str(fnd.get("issue", ""))[:160],
+                        "recommendation": str(fnd.get("recommendation", ""))[:160],
+                    }
+                    for fnd in prev_findings
+                    if isinstance(fnd, dict) and str(fnd.get("severity", "")).lower() in ("critical", "high", "medium")
+                ]
+                pstate["last_review_non_pass"] = [
+                    {
+                        "req_id": row.get("req_id", "?"),
+                        "status": row.get("status", "?"),
+                        "evidence": row.get("evidence", ""),
+                    }
+                    for row in prev_trace
+                    if isinstance(row, dict) and row.get("status") != "PASS"
+                ]
+                _record_finding_file_history(pstate, prev_findings)
+                _save_state(state, state_path)
                 phase_warnings.append({
                     "check": "unprocessed_review",
                     "previous_reviewed_sha": prev_sha,
+                    "auto_ingested": True,
                     "message": (
-                        f"Unprocessed review report exists for earlier SHA {prev_sha[:10]} "
+                        f"Auto-ingested skipped review report for earlier SHA {prev_sha[:10]} "
                         f"({os.path.relpath(review_out_path, root)}). Run `sg.py accept-review` after each review "
-                        "so fix_cycles and sibling sweeps are recorded accurately."
+                        "so sibling sweeps run before editing."
                     ),
                 })
         except (OSError, json.JSONDecodeError):
             pass
+
+    fix_cycles = int(pstate.get("fix_cycles", 0))
+    max_fix_cycles = int(thresholds.get("max_fix_cycles", 5))
+    repeat_files = sorted(f for f, cnt in (pstate.get("finding_file_counts") or {}).items() if cnt >= 2)
+    if fix_cycles > max_fix_cycles and not getattr(args, "force_cycle", False):
+        _fail(
+            f"Review cycle budget exceeded (fix_cycles={fix_cycles} > max_fix_cycles={max_fix_cycles}). "
+            "Stop and escalate to the user — choose: (1) fresh-context fix handoff + `--force-cycle`, "
+            "(2) split the stuck requirement into a follow-up phase, or (3) resolve spec conflict + `--force-cycle`.",
+            exit_code=1,
+            escalate_to_user=True,
+            fix_cycles=fix_cycles,
+            max_fix_cycles=max_fix_cycles,
+            remaining_findings=pstate.get("last_review_findings") or [],
+            repeat_files=repeat_files,
+            unpassed_requirements=pstate.get("last_review_non_pass") or [],
+        )
+    if 3 <= fix_cycles <= max_fix_cycles:
+        phase_warnings.append({
+            "check": "pivot_warning",
+            "fix_cycles": fix_cycles,
+            "max_fix_cycles": max_fix_cycles,
+            "repeat_files": repeat_files,
+            "message": (
+                f"Fix cycle {fix_cycles}/{max_fix_cycles}: stop patching symptoms. "
+                f"Re-read root cause & counterpart_files from scratch"
+                + (f" (repeat-offender files: {repeat_files[:5]})" if repeat_files else "")
+                + "."
+            ),
+        })
     req_lines: list[str] = []
     for req in phase["requirements"]:
         req_lines.append(f"- **`{req['id']}`**: {req['summary']}")
@@ -1819,8 +1904,49 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
         if anc.returncode == 0:
             delta_from_sha = prev_proc_sha
             delta_changed = _committed_changed_files(root, delta_from_sha)
+            delta_changed_set = set(delta_changed)
             prior_findings = pstate.get("last_review_findings") or []
             prior_non_pass = pstate.get("last_review_non_pass") or []
+
+            ack_map: dict[str, str] = {}
+            for raw_ack in getattr(args, "ack_untouched", None) or []:
+                if "=" in raw_ack:
+                    fid, reason = raw_ack.split("=", 1)
+                    if fid.strip():
+                        ack_map[fid.strip()] = reason.strip() or "acknowledged"
+                elif raw_ack.strip():
+                    ack_map[raw_ack.strip()] = "acknowledged"
+
+            # Enforce "No Trickle-Fix": every prior critical/high finding's file must be touched (or acked).
+            untouched_blocking: list[dict[str, Any]] = []
+            crit_high = [pf for pf in prior_findings if pf.get("severity") in ("critical", "high")]
+            for pf in crit_high:
+                fpath = _finding_file_path(pf.get("file", ""))
+                fid = str(pf.get("id", "?"))
+                if fpath and (root / fpath).exists() and fpath not in delta_changed_set and fid not in ack_map:
+                    untouched_blocking.append(pf)
+            if not crit_high and not pstate.get("review_pass", False):
+                meds = [pf for pf in prior_findings if pf.get("severity") == "medium"]
+                untouched_meds = [
+                    pf for pf in meds
+                    if (fpath := _finding_file_path(pf.get("file", "")))
+                    and (root / fpath).exists()
+                    and fpath not in delta_changed_set
+                    and str(pf.get("id", "?")) not in ack_map
+                ]
+                if len(untouched_meds) > int(thresholds.get("max_medium", 2)):
+                    untouched_blocking.extend(untouched_meds)
+            if untouched_blocking:
+                _fail(
+                    "Prior blocking finding file(s) were NOT modified in this fix cycle. "
+                    "Fix ALL blocking findings in one pass before spawning the next reviewer "
+                    "(or pass `--ack-untouched ID=reason` if fixed in another file or false positive).",
+                    exit_code=1,
+                    untouched_findings=untouched_blocking,
+                    delta_from_sha=delta_from_sha,
+                    delta_changed_files=delta_changed,
+                )
+
             dlines = [
                 f"A prior review already audited `{start_sha[:10]}..{delta_from_sha[:10]}`.",
                 f"- **Primary delta diff to audit deeply:** `git diff {delta_from_sha}..{head}`",
@@ -1836,6 +1962,10 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
                     dlines.append(
                         f"  - `{pf.get('id', '?')}` [{pf.get('severity', '?')}] `{pf.get('file', '')}` — {pf.get('issue', '')}"
                     )
+            if ack_map:
+                dlines.append("- **Implementer rationales for untouched finding files (verify!):**")
+                for fid, reason in ack_map.items():
+                    dlines.append(f"  - `{fid}`: {reason}")
             if prior_non_pass:
                 dlines.append("- **Prior non-PASS requirements to re-verify:**")
                 for np in prior_non_pass:
@@ -1844,7 +1974,6 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
                 "- Focus deep inspection on the delta diff + interacting `counterpart_files` rather than re-auditing unchanged files from scratch; still trace EVERY phase requirement ID in `traceability`."
             )
             delta_block = "\n## Fix-Cycle Delta Context\n" + "\n".join(dlines) + "\n"
-
     prompt = f"""# Targeted Fresh-Context Adversarial Review — Phase `{args.phase_id}`
 
 You are an **independent, read-only adversarial code reviewer** with ZERO prior implementation context. Assume the phase implementation has spec gaps, seam bugs, or missing negative tests until proven otherwise by code and tests.
@@ -2065,6 +2194,7 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
             "severity": str(fnd.get("severity", "?")).lower(),
             "file": fnd.get("file", ""),
             "issue": str(fnd.get("issue", ""))[:160],
+            "recommendation": str(fnd.get("recommendation", ""))[:160],
         }
         for fnd in findings
         if str(fnd.get("severity", "")).lower() in ("critical", "high", "medium")
@@ -2073,6 +2203,7 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
     test_globs = manifest.get("test_globs", DEFAULT_TEST_GLOBS)
     sibling_sweep: list[dict[str, Any]] = []
     sweep_rel = ""
+    repeat_files: list[str] = []
     if accepted:
         pstate["review_pass"] = True
         pstate["reviewed_sha"] = head
@@ -2080,6 +2211,7 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
         pstate["review_pass"] = False
         pstate["reviewed_sha"] = ""
         pstate["fix_cycles"] = int(pstate.get("fix_cycles", 0)) + 1
+        repeat_files = _record_finding_file_history(pstate, findings)
         sibling_sweep = _run_sibling_sweep(root, findings, test_globs)
         sweep_path = state_path.parent / f"sibling-sweep-{args.phase_id}.json"
         sweep_path.write_text(json.dumps(sibling_sweep, indent=2) + "\n")
@@ -2107,6 +2239,7 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
                 "severity": str(fnd.get("severity", "?")).lower(),
                 "file": fnd.get("file", ""),
                 "issue": str(fnd.get("issue", ""))[:160],
+                "recommendation": str(fnd.get("recommendation", ""))[:160],
                 "sibling_hits": sweep_hits_by_id.get(fnd.get("id"), 0),
             }
             for fnd in findings
@@ -2120,7 +2253,22 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
                 entry["matches"] = matches[:5]
                 entry["matches_truncated"] = True
             preview_sweep.append(entry)
-        payload["escalate_to_user"] = pstate["fix_cycles"] > max_fix_cycles
+        escalate = pstate["fix_cycles"] > max_fix_cycles
+        payload["escalate_to_user"] = escalate
+        if repeat_files:
+            payload["repeat_files"] = repeat_files
+        if 3 <= pstate["fix_cycles"] <= max_fix_cycles:
+            payload["pivot_warning"] = (
+                f"Fix cycle {pstate['fix_cycles']}/{max_fix_cycles}: stop patching symptoms; "
+                "re-read repeat_files & counterpart_files from scratch to diagnose root cause."
+            )
+        if escalate:
+            payload["escalation_hint"] = (
+                "Review cycle budget exceeded. Escalate to the user and pick: "
+                "(1) fresh-context fix handoff + `review-packet --force-cycle`, "
+                "(2) split the stuck requirement into a follow-up phase, or "
+                "(3) resolve spec conflict + `review-packet --force-cycle`."
+            )
         payload["blocking_findings"] = blocking_findings
         payload["sibling_sweep_file"] = sweep_rel
         payload["sibling_sweep"] = preview_sweep
@@ -2401,7 +2549,7 @@ def main() -> None:
     s.add_argument("--spec", default="")
     s.add_argument("--invariants", default="")
     s.add_argument("--max-medium", type=int, default=2, dest="max_medium")
-    s.add_argument("--max-fix-cycles", type=int, default=2, dest="max_fix_cycles")
+    s.add_argument("--max-fix-cycles", type=int, default=5, dest="max_fix_cycles")
     s.add_argument(
         "--ignore-dirty",
         action="append",
@@ -2434,6 +2582,19 @@ def main() -> None:
         default=[],
         dest="ignore_dirty",
         help="One-shot repo-relative path or glob for unrelated shared-worktree dirty files (repeatable)",
+    )
+    s.add_argument(
+        "--ack-untouched",
+        action="append",
+        default=[],
+        dest="ack_untouched",
+        help="Justify an untouched prior finding file (`ID=reason`) so the next reviewer verifies it (repeatable)",
+    )
+    s.add_argument(
+        "--force-cycle",
+        action="store_true",
+        dest="force_cycle",
+        help="Override the max_fix_cycles circuit breaker after explicit user approval",
     )
 
     s = sub.add_parser("accept-review", parents=[plan_parent], help="Validate reviewer JSON against objective counts & emit sibling sweeps on failure")

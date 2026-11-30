@@ -44,7 +44,7 @@ flowchart TD
 
 ### Step 0: Scout, Clarify Plan (Optional Vale STELite), & Compile Contracts
 1. Read the spec/plan completely. If the codebase is unfamiliar, run parallel read-only `scout` agents to map files and callers first.
-2. Split the plan into sequential phases targeting `<= 15` modified production files per phase (up to `18` for full-stack vertical slices; binary/static assets like fonts, images, `LICENSE`, and lockfiles are excluded from `max_files`). Inspect `Makefile`, `package.json`, or `pyproject.toml` for required build tags (e.g. `-tags ...`), env vars, and read-only lockfile flags (e.g. `pnpm --frozen-lockfile`). Order `Gate:` fast-checks-first (`typecheck && lint && unit tests && build`) and run full modified packages/suites in `Gate:` (not narrowed single-test filters like `-run`/`-k`/`-t`) so sibling contract tests catch regressions before review.
+2. Split the plan into sequential phases scoped to **1–2 cohesive surfaces** (`<= 8–12` non-test files typical; up to `15–18` only for a single full-stack vertical slice — never bundle unrelated subsystems; binary/static assets like fonts, images, `LICENSE`, and lockfiles are excluded from `max_files`). Pin implicit prose invariants directly into each phase's `requirements` before Round 1. Inspect `Makefile`, `package.json`, or `pyproject.toml` for required build tags (e.g. `-tags ...`), env vars, and read-only lockfile flags (e.g. `pnpm --frozen-lockfile`). Order `Gate:` fast-checks-first (`typecheck && lint && unit tests && build`) and run full modified packages/suites in `Gate:` (not narrowed single-test filters like `-run`/`-k`/`-t`) so sibling contract tests catch regressions before review.
 3. Rewrite ambiguous requirements in `plan.md` using **STE-lite + RFC 2119 normative keywords** BEFORE writing code:
    - **RFC 2119 severity scale:**
      - `MUST` / `MUST NOT` = hard contract blocker (violation fails review).
@@ -70,15 +70,16 @@ python3 <skill-dir>/sg.py init <plan-name> \
   --manifest .specgate/contracts.json \
   --spec <path-to-spec.md> \
   --invariants <path-to-invariants.md> \
-  --max-medium 2 --max-fix-cycles 2
+  --max-medium 2 --max-fix-cycles 5
 
 python3 .specgate/sg.py start-phase <phase-id>
 ```
-**Crash/compaction resume & checklist:** `start-phase` prints the phase's required seam, `Forbid`, and negative-boundary test checklist upfront. `.specgate/<plan-name>/state.json` persists `start_sha`, `checked_sha`, `reviewed_sha`, `end_sha`, and `fix_cycles` on disk — run `python3 .specgate/sg.py status` after any crash or compaction to resume deterministically (pass `--max-fix-cycles 3` at `init` for complex multi-layer phases).
+**Crash/compaction resume & checklist:** `start-phase` prints the phase's required seam, `Forbid`, and negative-boundary test checklist upfront. `.specgate/<plan-name>/state.json` persists `start_sha`, `checked_sha`, `reviewed_sha`, `end_sha`, and `fix_cycles` on disk — run `python3 .specgate/sg.py status` after any crash or compaction to resume deterministically.
 
 ### Step 2: Implement the Phase
 - **If `execution_mode: "direct"`:** Implement directly in the main session. Read both halves of every contract before editing. Write real seam + negative-boundary tests (never isolated mocks or static-markup-only tests for interactive flows).
 - **If `execution_mode: "swarm"`:** First land and enable `mechanical_oracle_cmd`, verify it flags every target file, then dispatch parallel workers on strictly disjoint files until the oracle exits `0`.
+- **Pre-Review Self-Audit** before committing: (1) zero stubs/placeholders/hardcoded `0`/`[]` or synthetic fallback data, (2) verify every SQL table/column/field name against actual schema/DDL/types, (3) wire both visual rendering and interactive handler guards, (4) confirm every new symbol has a real non-test caller, and (5) run real component/handler tests (not isolated helper copies).
 - Iterate with targeted local tests (or run `sg.py check-phase` on your uncommitted worktree) until green, then commit the phase cleanly before running `sg.py check-phase` + `sg.py review-packet`.
 
 ### Step 3: Run Hard-Fail Mechanical Gate
@@ -116,7 +117,9 @@ Spawn a **fresh, read-only reviewer subagent** with zero implementation history,
 python3 .specgate/sg.py accept-review <phase-id> .specgate/<plan>/review-<phase-id>.json
 ```
 - **Exit `0`:** `0` Critical, `0` High, `<= max_medium` Medium, `100%` requirements `PASS`, and `reviewed_sha == HEAD`. Proceed to Step 6.
-- **Exit `1`:** Prints failure reasons AND automatically runs **`sibling_sweep`** for every finding's `sibling_pattern` (saved to `sibling-sweep-<phase-id>.json`). Audit every sibling `file:line`, fix the full bug class, add seam + negative-boundary tests, commit, and return to Step 3. If `escalate_to_user: true` (`fix_cycles > max_fix_cycles`), stop and present the remaining findings to the user.
+- **Exit `1`:** Prints `blocking_findings` (with `recommendation`) AND runs **`sibling_sweep`** (saved to `sibling-sweep-<phase-id>.json`). Fix **all** Critical, High, and trivial Medium findings + sibling instances in **one batched commit** before returning to Step 3 — `review-packet` hard-fails if any prior blocking finding's file is untouched (pass `--ack-untouched ID=reason` only if fixed in another file or false positive).
+  - **Cycle 3 pivot:** If `pivot_warning` fires (`repeat_files`), stop patching symptoms — re-read those files and `counterpart_files` from scratch (or dispatch a read-only `scout`) to diagnose the root cause.
+  - **Cycle > `max_fix_cycles` (default `5`) hard stop:** `review-packet` exits `1` (`close-phase` stays blocked — never close with bugs). Present the triage payload to the user and pick one: (1) fresh-context fix handoff + `review-packet --force-cycle`, (2) split the stuck requirement into a follow-up phase in `plan.md`, or (3) resolve the spec conflict with the user + `review-packet --force-cycle`.
 
 ### Step 6: Close Phase & Advance
 ```bash

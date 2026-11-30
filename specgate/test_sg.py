@@ -1012,6 +1012,7 @@ class TestFeedbackImprovements:
             "severity": "high",
             "file": "src/a.ts:1",
             "issue": "Unguarded command call",
+            "recommendation": "Guard all calls",
             "sibling_hits": 8,
         }]
         assert acc["sibling_sweep"][0]["match_count"] == 8
@@ -1236,3 +1237,107 @@ class TestFeedbackImprovements:
         # Both custom generated/** AND default *.woff2 excluded from blast_radius
         assert out["changed_non_test_files"] == 1
         assert out["changed_asset_files"] == 2
+
+    def test_no_trickle_fix_gate_ack_untouched_and_same_head_unprocessed_block(self, repo: Path):
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Fix both files"}],
+            }]
+        })
+        assert sg(repo, ["init", "trickle", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        (repo / "a.ts").write_text("export const a = 1;\n")
+        (repo / "b.ts").write_text("export const b = 1;\n")
+        _git(repo, "add", "a.ts", "b.ts")
+        _git(repo, "commit", "-q", "-m", "r1")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        code, pkt1 = sg(repo, ["review-packet", "p1"])
+        assert code == 0
+
+        rev = repo / pkt1["expected_review_json"]
+        rev.write_text(json.dumps({
+            "phase_id": "p1",
+            "reviewed_sha": pkt1["reviewed_sha"],
+            "traceability": [{"req_id": "REQ-1", "status": "PARTIAL", "evidence": "a.ts:1"}],
+            "findings": [
+                {"id": "F1", "severity": "high", "file": "a.ts:1", "issue": "Bug A", "recommendation": "Fix A"},
+                {"id": "F2", "severity": "high", "file": "b.ts:1", "issue": "Bug B", "recommendation": "Fix B"},
+            ],
+            "summary": "Two highs.",
+        }))
+        # Same-HEAD re-run of review-packet before accept-review MUST hard-fail
+        code_same, _ = sg(repo, ["review-packet", "p1"])
+        assert code_same == 1
+
+        code_acc, acc = sg(repo, ["accept-review", "p1", str(rev)])
+        assert code_acc == 1
+        assert acc["blocking_findings"][0]["recommendation"] == "Fix A"
+
+        # Trickle-fix only a.ts (leave b.ts untouched) -> review-packet MUST hard-fail
+        (repo / "a.ts").write_text("export const a = 2;\n")
+        _git(repo, "add", "a.ts")
+        _git(repo, "commit", "-q", "-m", "fix only a")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        code_blk, blk = sg(repo, ["review-packet", "p1"])
+        assert code_blk == 1
+        assert [f["id"] for f in blk["untouched_findings"]] == ["F2"]
+
+        # Explicit --ack-untouched unblocks and injects rationale into packet for reviewer verification
+        code_ack, pkt2 = sg(repo, ["review-packet", "p1", "--ack-untouched", "F2=Fixed via shared helper in a.ts"])
+        assert code_ack == 0
+        pkt2_text = (repo / pkt2["packet_file"]).read_text()
+        assert "Fixed via shared helper in a.ts" in pkt2_text
+
+    def test_cycle_3_pivot_warning_and_hard_circuit_breaker_with_force_cycle(self, repo: Path):
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Converge cleanly"}],
+            }]
+        })
+        assert sg(repo, ["init", "cb", "--manifest", ".specgate/contracts.json", "--max-fix-cycles", "3"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        (repo / "a.ts").write_text("export const a = 0;\n")
+        _git(repo, "add", "a.ts")
+        _git(repo, "commit", "-q", "-m", "c0")
+
+        for i in range(1, 5):
+            (repo / "a.ts").write_text(f"export const a = {i};\n")
+            _git(repo, "add", "a.ts")
+            _git(repo, "commit", "-q", "-m", f"c{i}")
+            assert sg(repo, ["check-phase", "p1"])[0] == 0
+            code_p, pkt = sg(repo, ["review-packet", "p1"])
+            assert code_p == 0
+            rev = repo / pkt["expected_review_json"]
+            rev.write_text(json.dumps({
+                "phase_id": "p1",
+                "reviewed_sha": pkt["reviewed_sha"],
+                "traceability": [{"req_id": "REQ-1", "status": "PARTIAL", "evidence": "a.ts:1"}],
+                "findings": [{"id": "F1", "severity": "high", "file": "a.ts:1", "issue": f"Still broken {i}", "recommendation": "Fix root cause"}],
+                "summary": "Failing.",
+            }))
+            code_a, acc = sg(repo, ["accept-review", "p1", str(rev)])
+            assert code_a == 1
+            if i == 3:
+                assert "pivot_warning" in acc
+                assert "a.ts" in acc["repeat_files"]
+            if i == 4:
+                assert acc["escalate_to_user"] is True
+                assert "escalation_hint" in acc
+
+        # Cycle 4 > max_fix_cycles=3 -> review-packet MUST hard-stop unless --force-cycle
+        (repo / "a.ts").write_text("export const a = 99;\n")
+        _git(repo, "add", "a.ts")
+        _git(repo, "commit", "-q", "-m", "c5")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        code_stop, stop = sg(repo, ["review-packet", "p1"])
+        assert code_stop == 1
+        assert stop["escalate_to_user"] is True
+        assert "a.ts" in stop["repeat_files"]
+
+        # --force-cycle unblocks after user approval
+        code_force, _ = sg(repo, ["review-packet", "p1", "--force-cycle"])
+        assert code_force == 0
