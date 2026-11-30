@@ -71,9 +71,11 @@ DEFAULT_ASSET_GLOBS = [
     "*.lock",
 ]
 
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 GENERIC_ERROR_LINE_RE = re.compile(
     r"(?:^|\s)(?:--- FAIL:|FAIL\b|FAILED\b|ERROR\b|error(?:\[[^\]]+\]|\s+TS\d+|\s*:)|AssertionError|SyntaxError|TypeError|ReferenceError|Traceback\b|panic:)"
 )
+GENERIC_SUMMARY_FAIL_RE = re.compile(r"^\s*(?:FAIL|FAILED)\b")
 GENERIC_WARNING_LINE_RE = re.compile(
     r"^\s*(?:[A-Za-z0-9_./-]+:\s*)*warning(?:\[[^\]]+\])?:",
     re.IGNORECASE,
@@ -193,31 +195,35 @@ def _format_failure_output(
         fh.write(f"=== {label} ===\n{combined}\n\n")
     log_rel = os.path.relpath(log_path, root)
 
-    lines = [ln for ln in combined.splitlines() if ln.strip()]
-    if not lines:
+    raw_lines = [ln for ln in combined.splitlines() if ln.strip()]
+    if not raw_lines:
         return "", log_rel
+    clean_lines = [ANSI_ESCAPE_RE.sub("", ln) for ln in raw_lines]
 
     anchor = -1
-    for i, ln in enumerate(lines):
-        if GENERIC_WARNING_LINE_RE.match(ln):
+    anchor_is_summary = False
+    for i, cln in enumerate(clean_lines):
+        if GENERIC_WARNING_LINE_RE.match(cln):
             continue
-        if GENERIC_ERROR_LINE_RE.search(ln):
+        if GENERIC_ERROR_LINE_RE.search(cln):
             anchor = i
+            anchor_is_summary = bool(GENERIC_SUMMARY_FAIL_RE.match(cln))
             break
 
     if anchor >= 0:
-        start = max(0, anchor - 1)
+        lookback = 6 if anchor_is_summary else 1
+        start = max(0, anchor - lookback)
         excerpt: list[str] = []
-        for ln in lines[start:]:
-            if GENERIC_WARNING_LINE_RE.match(ln):
+        for ln, cln in zip(raw_lines[start:], clean_lines[start:]):
+            if GENERIC_WARNING_LINE_RE.match(cln):
                 continue
             excerpt.append(ln)
             if len(excerpt) >= max_lines:
                 break
         return "\n".join(excerpt), log_rel
 
-    non_warn = [ln for ln in lines if not GENERIC_WARNING_LINE_RE.match(ln)]
-    pool = non_warn if non_warn else lines
+    non_warn = [ln for ln, cln in zip(raw_lines, clean_lines) if not GENERIC_WARNING_LINE_RE.match(cln)]
+    pool = non_warn if non_warn else raw_lines
     return "\n".join(pool[-max_lines:]), log_rel
 
 
@@ -1408,7 +1414,7 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
     }
     if r_strict.returncode != 0:
         excerpt, log_rel = _format_failure_output(
-            r_strict.stdout, r_strict.stderr, gate_log_path, root, f"strict_gate: {strict_cmd}", max_lines=20
+            r_strict.stdout, r_strict.stderr, gate_log_path, root, f"strict_gate: {strict_cmd}", max_lines=30
         )
         failures.append({
             "check": "strict_gate",
@@ -1441,7 +1447,7 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
             })
 
     # 3, 4, 5, 6. Per-requirement deterministic code invariants
-    asset_globs = manifest.get("asset_globs", DEFAULT_ASSET_GLOBS)
+    asset_globs = list(DEFAULT_ASSET_GLOBS) + list(manifest.get("asset_globs", []))
     start_sha = pstate.get("start_sha") or state.get("base_sha", "")
     changed_files = _changed_files_since(root, start_sha, ignore_working_tree=ignored_dirty_set)
     changed_test_files = [f for f in changed_files if _is_test_file(f, test_globs)]
@@ -1799,6 +1805,45 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
         hlines = [f"- {note}" for note in harness_notes if str(note).strip()]
         if hlines:
             harness_block = "\n## Test Harness Constraints\n" + "\n".join(hlines) + "\n"
+    delta_from_sha = ""
+    delta_changed: list[str] = []
+    delta_block = ""
+    prev_proc_sha = str(pstate.get("last_processed_review_sha", "") or "").strip()
+    if prev_proc_sha and prev_proc_sha != head:
+        anc = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", prev_proc_sha, head],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+        if anc.returncode == 0:
+            delta_from_sha = prev_proc_sha
+            delta_changed = _committed_changed_files(root, delta_from_sha)
+            prior_findings = pstate.get("last_review_findings") or []
+            prior_non_pass = pstate.get("last_review_non_pass") or []
+            dlines = [
+                f"A prior review already audited `{start_sha[:10]}..{delta_from_sha[:10]}`.",
+                f"- **Primary delta diff to audit deeply:** `git diff {delta_from_sha}..{head}`",
+                f"- **Delta files changed ({len(delta_changed)}):**",
+            ]
+            if delta_changed:
+                dlines.extend(f"  - `{f}`" for f in delta_changed)
+            else:
+                dlines.append("  - (none)")
+            if prior_findings:
+                dlines.append("- **Prior findings to verify resolved (zero regressions):**")
+                for pf in prior_findings:
+                    dlines.append(
+                        f"  - `{pf.get('id', '?')}` [{pf.get('severity', '?')}] `{pf.get('file', '')}` — {pf.get('issue', '')}"
+                    )
+            if prior_non_pass:
+                dlines.append("- **Prior non-PASS requirements to re-verify:**")
+                for np in prior_non_pass:
+                    dlines.append(f"  - `{np.get('req_id', '?')}` ({np.get('status', '?')}): {np.get('evidence', '')}")
+            dlines.append(
+                "- Focus deep inspection on the delta diff + interacting `counterpart_files` rather than re-auditing unchanged files from scratch; still trace EVERY phase requirement ID in `traceability`."
+            )
+            delta_block = "\n## Fix-Cycle Delta Context\n" + "\n".join(dlines) + "\n"
 
     prompt = f"""# Targeted Fresh-Context Adversarial Review — Phase `{args.phase_id}`
 
@@ -1823,7 +1868,7 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
    - Write each `recommendation` as short active-voice imperatives naming exact symbols and any counterpart file that must stay aligned; add a `Do not ...` guardrail if a naive fix risks a regression.
    - Include `sibling_pattern` and `scope_paths` on every non-unique finding so `sg.py accept-review` sweeps all sibling sites in the module.
 6. **Objective pass gate (no float score gating):** Phase passes ONLY if `critical == 0`, `high == 0`, `medium <= {thresholds['max_medium']}`, `untraced == 0`, and `100%` of phase requirements are `PASS` in `traceability`. Optional `score` is telemetry only.
-{warn_block}{harness_block}{shared_wt_block}
+{delta_block}{warn_block}{harness_block}{shared_wt_block}
 ## Phase Requirements to Trace (EVERY ID must appear in `traceability`)
 {chr(10).join(req_lines)}
 
@@ -1864,7 +1909,7 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
     packet_path.parent.mkdir(parents=True, exist_ok=True)
     packet_path.write_text(prompt)
 
-    _out({
+    pkt_out: dict[str, Any] = {
         "ok": True,
         "phase": args.phase_id,
         "reviewed_sha": head,
@@ -1874,7 +1919,11 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
         "warnings": phase_warnings,
         "packet_file": os.path.relpath(packet_path, root),
         "expected_review_json": os.path.relpath(review_out_path, root),
-    })
+    }
+    if delta_from_sha:
+        pkt_out["delta_from_sha"] = delta_from_sha
+        pkt_out["delta_changed_files"] = len(delta_changed)
+    _out(pkt_out)
 
 
 def _run_sibling_sweep(root: Path, findings: list[dict[str, Any]], test_globs: list[str]) -> list[dict[str, Any]]:
@@ -2010,6 +2059,17 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
         pstate["last_score"] = score
     pstate["last_reviewed_at"] = _now()
     pstate["last_processed_review_sha"] = head
+    pstate["last_review_findings"] = [
+        {
+            "id": fnd.get("id", "?"),
+            "severity": str(fnd.get("severity", "?")).lower(),
+            "file": fnd.get("file", ""),
+            "issue": str(fnd.get("issue", ""))[:160],
+        }
+        for fnd in findings
+        if str(fnd.get("severity", "")).lower() in ("critical", "high", "medium")
+    ]
+    pstate["last_review_non_pass"] = non_pass_reqs
     test_globs = manifest.get("test_globs", DEFAULT_TEST_GLOBS)
     sibling_sweep: list[dict[str, Any]] = []
     sweep_rel = ""

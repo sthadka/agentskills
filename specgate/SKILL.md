@@ -44,7 +44,7 @@ flowchart TD
 
 ### Step 0: Scout, Clarify Plan (Optional Vale STELite), & Compile Contracts
 1. Read the spec/plan completely. If the codebase is unfamiliar, run parallel read-only `scout` agents to map files and callers first.
-2. Split the plan into sequential phases targeting `<= 15` modified production files per phase (up to `18` for full-stack vertical slices; binary/static assets like fonts, images, `LICENSE`, and lockfiles are excluded from `max_files`). Inspect `Makefile`, `package.json`, or `pyproject.toml` for required build tags (e.g. `-tags ...`), env vars, and read-only lockfile flags (e.g. `pnpm --frozen-lockfile`), and order `Gate:` fast-checks-first (`typecheck && lint && unit tests && build`) so errors fail in seconds.
+2. Split the plan into sequential phases targeting `<= 15` modified production files per phase (up to `18` for full-stack vertical slices; binary/static assets like fonts, images, `LICENSE`, and lockfiles are excluded from `max_files`). Inspect `Makefile`, `package.json`, or `pyproject.toml` for required build tags (e.g. `-tags ...`), env vars, and read-only lockfile flags (e.g. `pnpm --frozen-lockfile`). Order `Gate:` fast-checks-first (`typecheck && lint && unit tests && build`) and run full modified packages/suites in `Gate:` (not narrowed single-test filters like `-run`/`-k`/`-t`) so sibling contract tests catch regressions before review.
 3. Rewrite ambiguous requirements in `plan.md` using **STE-lite + RFC 2119 normative keywords** BEFORE writing code:
    - **RFC 2119 severity scale:**
      - `MUST` / `MUST NOT` = hard contract blocker (violation fails review).
@@ -102,7 +102,7 @@ python3 .specgate/sg.py review-packet <phase-id>
 ```
 Spawn a **fresh, read-only reviewer subagent** with zero implementation history, pointing it at `.specgate/<plan>/review-packet-<phase-id>.md`. The packet instructs the reviewer to:
 - Load **`reviewer/SKILL.md` + `reviewer/CHECKLIST-CATALOG.md`** and select only the stack modules relevant to this phase's diff.
-- Inspect `git diff <start_sha>..HEAD` + every declared `counterpart_files` (targeted to the phase — never a slow whole-repo audit).
+- Inspect `git diff <start_sha>..HEAD` + every declared `counterpart_files` (targeted to the phase — never a slow whole-repo audit). On fix cycles (`accept-review` followed by new commits), `review-packet` automatically adds a `Fix-Cycle Delta Context` section with `git diff <prev_reviewed_sha>..HEAD` + prior findings so round 2+ focuses on the delta instead of re-auditing unchanged files.
 - Audit real test assertions against every declared `counterparts` seam and `negative_boundaries` item.
 - Write the strict JSON report to `expected_review_json` (including `sibling_pattern` + `scope_paths` for every finding).
 

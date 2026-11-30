@@ -1149,3 +1149,90 @@ class TestFeedbackImprovements:
         code, pkt2 = sg(repo, ["review-packet", "p1"])
         assert code == 0
         assert any(w.get("check") == "unprocessed_review" for w in pkt2["warnings"])
+
+    def test_review_packet_delta_context_on_fix_cycle_and_rebase_fallback(self, repo: Path):
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Fix race condition"}],
+            }]
+        })
+        assert sg(repo, ["init", "delta", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        (repo / "a.ts").write_text("export const a = 1;\n")
+        (repo / "b.ts").write_text("export const b = 1;\n")
+        _git(repo, "add", "a.ts", "b.ts")
+        _git(repo, "commit", "-q", "-m", "r1")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        code, pkt1 = sg(repo, ["review-packet", "p1"])
+        assert code == 0
+        assert "delta_from_sha" not in pkt1
+
+        rev = repo / pkt1["expected_review_json"]
+        rev.write_text(json.dumps({
+            "phase_id": "p1",
+            "reviewed_sha": pkt1["reviewed_sha"],
+            "traceability": [{"req_id": "REQ-1", "status": "PARTIAL", "evidence": "a.ts:1"}],
+            "findings": [{
+                "id": "F1",
+                "severity": "high",
+                "file": "a.ts:1",
+                "issue": "Missing race token check",
+                "recommendation": "Check token",
+            }],
+            "summary": "Race found.",
+        }))
+        assert sg(repo, ["accept-review", "p1", str(rev)])[0] == 1
+
+        # Fix only a.ts in round 2
+        (repo / "a.ts").write_text("export const a = 2;\n")
+        _git(repo, "add", "a.ts")
+        _git(repo, "commit", "-q", "-m", "r2 fix")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        code, pkt2 = sg(repo, ["review-packet", "p1"])
+        assert code == 0
+        assert pkt2["delta_from_sha"] == pkt1["reviewed_sha"]
+        assert pkt2["delta_changed_files"] == 1
+        pkt2_text = (repo / pkt2["packet_file"]).read_text()
+        assert "## Fix-Cycle Delta Context" in pkt2_text
+        assert f"git diff {pkt1['reviewed_sha']}..{pkt2['reviewed_sha']}" in pkt2_text
+        assert "Missing race token check" in pkt2_text
+        assert "`a.ts`" in pkt2_text
+
+    def test_ansi_warning_flood_and_pre_fail_compiler_errors_and_additive_asset_globs(self, repo: Path):
+        fail_cmd = (
+            "python3 -c \""
+            "import sys; "
+            "print('pkg/a.go:10:2: undefined: Foo'); "
+            "print('pkg/a.go:12:5: too many arguments'); "
+            "print('FAIL\\tpkg/a [build failed]'); "
+            "[print(f'\\x1b[33mwarning:\\x1b[0m noisy line {i}', file=sys.stderr) for i in range(30)]; "
+            "sys.exit(1)\""
+        )
+        _write_manifest(repo, {
+            "asset_globs": ["generated/**"],
+            "phases": [{
+                "id": "p1",
+                "max_files": 1,
+                "strict_gate_cmd": fail_cmd,
+                "requirements": [{"id": "REQ-1", "summary": "Verify excerpt and additive asset globs"}],
+            }]
+        })
+        assert sg(repo, ["init", "ansi", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        (repo / "generated").mkdir()
+        (repo / "generated" / "models.ts").write_text("// gen\n")
+        (repo / "font.woff2").write_bytes(b"w")
+        (repo / "app.ts").write_text("export const x = 1;\n")
+        _git(repo, "add", "generated/", "font.woff2", "app.ts")
+        _git(repo, "commit", "-q", "-m", "add files")
+        code, out = sg(repo, ["check-phase", "p1"])
+        assert code == 1
+        tail = out["failures"][0]["output_tail"]
+        assert "pkg/a.go:10:2: undefined: Foo" in tail
+        assert "pkg/a.go:12:5: too many arguments" in tail
+        assert "noisy line 29" not in tail
+        # Both custom generated/** AND default *.woff2 excluded from blast_radius
+        assert out["changed_non_test_files"] == 1
+        assert out["changed_asset_files"] == 2

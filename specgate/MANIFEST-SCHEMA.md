@@ -46,7 +46,7 @@ Embed a fenced ```` ```specgate ```` JSON block anywhere in `plan.md`; `compile-
 |---|---|---|---|
 | `name` | `string` | Optional | Human-readable plan title |
 | `test_globs` | `string[]` | Optional | Test file globs excluded from `must_define` & `must_consume_in_non_test`. Defaults cover `*_test.*`, `*.test.*`, `*.spec.*`, `test_*.*`, `*/test/*`, `*/tests/*`, `*/__tests__/*`, `*/testdata/*`, `*/fixtures/*`. |
-| `asset_globs` | `string[]` | Optional | Static/binary asset globs excluded from `blast_radius` (`max_files`). Defaults cover fonts (`.woff2`, `.ttf`), images (`.png`, `.svg`), `LICENSE*`, and lockfiles. |
+| `asset_globs` | `string[]` | Optional | Additional static/binary/generated globs merged with defaults (fonts, images, `LICENSE*`, lockfiles) and excluded from `blast_radius` (`max_files`), e.g. `["ui/bindings/**"]`. |
 | `ignore_dirs` | `string[]` | Optional | Additional ignored directories merged with `.git`, `node_modules`, `dist`, `target`, `vendor`, `.venv`, etc. |
 | `ignore_dirty_globs` | `string[]` | Optional | Repo-relative paths or globs for known unrelated shared-worktree dirty files (catch-all wildcards like `*`/`**` rejected; never overrides phase diff or `counterpart_files`). |
 | `test_harness_notes` | `string[]` | Optional | Repo test-runner constraints (e.g. `MiniDom` vs `jsdom`, `@types/node` scope) rendered in `review-packet` under `Test Harness Constraints`. |
@@ -60,7 +60,7 @@ Embed a fenced ```` ```specgate ```` JSON block anywhere in `plan.md`; `compile-
 | `title` | `string` | Optional | Short human summary. |
 | `execution_mode` | `"direct" \| "swarm"` | Optional | Default `"direct"`. `"swarm"` is **rejected** unless `mechanical_oracle_cmd` is set. |
 | `max_files` | `integer` | Optional | Advisory blast-radius cap (default `15`; recommended `10–12` single-layer, `15–18` full-stack vertical slices; warns above `18`). Exceeding it emits a **warning** (never a hard block) surfaced in `review-packet`. |
-| `strict_gate_cmd` | `string` | **Yes** | Full toolchain gate (strict typecheck + full linter + build + tests). Must exit `0`. |
+| `strict_gate_cmd` | `string` | **Yes** | Full toolchain gate (strict typecheck + full linter + build + full modified package tests — avoid narrowed single-test filters like `-run`/`-k`/`-t` in `Gate:`). Must exit `0`. |
 | `mechanical_oracle_cmd` | `string` | Required if `swarm` | Compiler/linter oracle failing until every file is migrated. |
 | `live_smoke_cmd` | `string` | Optional | Real-runtime smoke verification command (CLI / HTTP / headless browser). |
 | `requirements` | `Requirement[]` | **Yes** | Non-empty requirement list; every `id` must appear as `PASS` in the reviewer's `traceability[]`. |
@@ -80,7 +80,7 @@ Embed a fenced ```` ```specgate ```` JSON block anywhere in `plan.md`; `compile-
 
 ### Common Patterns
 - **Multi-phase producer → consumer:** When Phase N builds a pure module (`commentTree.ts`) and Phase N+1 wires it into the app (`ActivityStream.tsx`), use `Consume: \`buildCommentTree\` (>=1 file, min_occurrences: 2)` in Phase N and `(>=2 files)` in Phase N+1.
-- **UI `live_smoke_cmd`:** Point `Live:` at a fast headless/HTTP check (e.g. `node scripts/smoke-ui.mjs` or `curl -sf http://localhost:5173/health`) so `check-phase` verifies the real rendered surface.
+- **UI `live_smoke_cmd`:** Point `Live:` at a fast headless/HTTP check (e.g. `node scripts/smoke-ui.mjs` navigating changed routes and asserting 0 `pageerror` / 0 `console.error`, or `curl -sf http://localhost:5173/health`) so `check-phase` verifies the real rendered surface.
 - **Read-only toolchain gates (fast-first):** Order `Gate:` fast-checks-first (`typecheck && lint && unit tests && build`) and prefer read-only lockfile flags (e.g. `pnpm --frozen-lockfile`) so checks fail fast and never dirty `pnpm-lock.yaml`.
 - **Union-extension / runtime-filter invariants:** Use `- Forbid:` (alias `- Forbid-Pattern:`) with a path scope (e.g. `- Forbid: \`ALL_COLUMN_IDS\.filter\` in \`ui/src/state/viewPrefs.ts\``) to catch stale allowlists deterministically before review.
 ---
