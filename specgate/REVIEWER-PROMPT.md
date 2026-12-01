@@ -23,7 +23,7 @@ SpecGate does **not** duplicate tech-stack review checklists. Instead, every pha
    - State the concrete failure first (`file:line` + observed behavior vs required behavior).
    - Write `recommendation` as short active-voice imperatives (one fix action per sentence), naming exact symbols and any counterpart file that must stay aligned.
    - Include an explicit `Do not ...` guardrail when a naive fix could cause a regression.
-   - Attach `sibling_pattern` + `scope_paths` for every non-unique finding so `sg.py accept-review` sweeps all sibling occurrences automatically.
+   - Attach `sibling_pattern` + `scope_paths` for every non-unique finding so `sg.py accept-review` sweeps all sibling occurrences automatically. Target the specific anti-pattern, symbol, or component callsite (e.g. `<IssueListView\b`, `nextLinkHeaderURL\(`) — NEVER generic language/framework keywords (`useCallback\(`, `useEffect\(`, `if `, `return `).
 
 ---
 

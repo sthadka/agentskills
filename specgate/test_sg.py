@@ -1368,3 +1368,28 @@ class TestFeedbackImprovements:
         code, out = sg(repo, ["check-phase", "p1"])
         assert code == 1
         assert any(f["check"] == "dead_code_markers" for f in out["failures"])
+
+    def test_cwd_flag_and_review_packet_working_directory_in_worktree(self, repo: Path, tmp_path: Path):
+        """sg.py -C/--cwd works before or after subcommand and review-packet embeds absolute Working directory."""
+        wt = tmp_path / "wt-cwd"
+        _git(repo, "worktree", "add", "-q", "-b", "wt-cwd-branch", str(wt))
+        mp = _write_manifest(wt, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Worktree cwd test"}],
+            }]
+        })
+        # Invoke sg.py from the MAIN repo using -C <worktree> (before and after subcommand)
+        code_init, init_out = sg(repo, ["-C", str(wt), "init", "wtplan", "--manifest", str(mp)])
+        assert code_init == 0
+        assert init_out["plan_name"] == "wtplan"
+        assert sg(repo, ["start-phase", "p1", "--cwd", str(wt)])[0] == 0
+        (wt / "f.ts").write_text("export const v = 1;\n")
+        _git(wt, "add", "f.ts")
+        _git(wt, "commit", "-q", "-m", "wt commit")
+        assert sg(repo, ["-C", str(wt), "check-phase", "p1"])[0] == 0
+        code_pkt, pkt = sg(repo, ["review-packet", "p1", "-C", str(wt)])
+        assert code_pkt == 0
+        pkt_text = (wt / pkt["packet_file"]).read_text()
+        assert f"Working directory: `{wt.resolve()}`" in pkt_text

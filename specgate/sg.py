@@ -1981,6 +1981,7 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
 ## Methodology (Compose with the `reviewer` Skill)
 1. **Load the `reviewer` skill (`skill://reviewer` / `reviewer/SKILL.md` + `reviewer/CHECKLIST-CATALOG.md`)** and select ONLY the checklist modules matching the tech stack touched by this phase's diff (Universal `U, T, P, A, D` + relevant Language/Framework/Infra modules).
 2. **Targeted scope (do NOT audit unrelated untouched code):**
+   - Working directory: `{root}` (run all `git` and read commands here)
    - Diff range: `git diff {start_sha}..{head}`
    - Changed files ({len(changed)}):
 {chr(10).join(f'     - `{f}`' for f in changed) if changed else '     - (none)'}
@@ -1995,7 +1996,7 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
 5. **Concrete findings & class-wide sibling sweep:**
    - Write each `issue` with exact `file:line`, observed behavior, and required behavior.
    - Write each `recommendation` as short active-voice imperatives naming exact symbols and any counterpart file that must stay aligned; add a `Do not ...` guardrail if a naive fix risks a regression.
-   - Include `sibling_pattern` and `scope_paths` on every non-unique finding so `sg.py accept-review` sweeps all sibling sites in the module.
+   - Include `sibling_pattern` and `scope_paths` on every non-unique finding so `sg.py accept-review` sweeps all sibling sites in the module. Target the specific anti-pattern, symbol, or component callsite (e.g. `<IssueListView\\b` or `nextLinkHeaderURL\\(`) — NEVER generic language/framework keywords (`useCallback\\(`, `useEffect\\(`, `if `, `return `).
 6. **Objective pass gate (no float score gating):** Phase passes ONLY if `critical == 0`, `high == 0`, `medium <= {thresholds['max_medium']}`, `untraced == 0`, and `100%` of phase requirements are `PASS` in `traceability`. Optional `score` is telemetry only.
 {delta_block}{warn_block}{harness_block}{shared_wt_block}
 ## Phase Requirements to Trace (EVERY ID must appear in `traceability`)
@@ -2517,12 +2518,27 @@ def cmd_status(args: argparse.Namespace) -> None:
 def main() -> None:
     p = argparse.ArgumentParser(prog="sg.py", description="SpecGate deterministic contract & review gate CLI")
     p.add_argument(
+        "-C",
+        "--cwd",
+        default="",
+        dest="top_cwd",
+        help="Run as if sg.py was started in this repo/worktree directory",
+    )
+    p.add_argument(
         "--plan",
         default="",
         dest="top_plan",
         help="Target SpecGate plan name (overrides SPECGATE_PLAN env var and .specgate/active-plan)",
     )
-    plan_parent = argparse.ArgumentParser(add_help=False)
+    cwd_parent = argparse.ArgumentParser(add_help=False)
+    cwd_parent.add_argument(
+        "-C",
+        "--cwd",
+        default="",
+        dest="sub_cwd",
+        help="Run as if sg.py was started in this repo/worktree directory",
+    )
+    plan_parent = argparse.ArgumentParser(add_help=False, parents=[cwd_parent])
     plan_parent.add_argument(
         "--plan",
         default="",
@@ -2531,19 +2547,19 @@ def main() -> None:
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    s = sub.add_parser("lint-plan", help="Lint a markdown plan with bundled STELite Vale rules (skips cleanly if vale is not on PATH)")
+    s = sub.add_parser("lint-plan", parents=[cwd_parent], help="Lint a markdown plan with bundled STELite Vale rules (skips cleanly if vale is not on PATH)")
     s.add_argument("plan_md")
     s.add_argument("--config", default="", help="Override vale.ini path (default: bundled specgate/vale.ini)")
     s.add_argument("--strict", action="store_true", help="Fail on warnings in addition to errors")
 
-    s = sub.add_parser("compile-manifest", help="Compile a markdown plan/spec into a validated contracts.json")
+    s = sub.add_parser("compile-manifest", parents=[cwd_parent], help="Compile a markdown plan/spec into a validated contracts.json")
     s.add_argument("plan_md")
     s.add_argument("--out", default="", help="Output JSON path (default: .specgate/contracts.json)")
     s.add_argument("--no-vale", action="store_true", dest="no_vale", help="Skip optional bundled Vale plan lint")
-    s = sub.add_parser("validate-manifest", help="Validate a contract manifest JSON file")
+    s = sub.add_parser("validate-manifest", parents=[cwd_parent], help="Validate a contract manifest JSON file")
     s.add_argument("manifest")
 
-    s = sub.add_parser("init", help="Initialize a SpecGate plan from a contract manifest")
+    s = sub.add_parser("init", parents=[cwd_parent], help="Initialize a SpecGate plan from a contract manifest")
     s.add_argument("plan_name")
     s.add_argument("--manifest", required=True)
     s.add_argument("--spec", default="")
@@ -2597,7 +2613,7 @@ def main() -> None:
         help="Override the max_fix_cycles circuit breaker after explicit user approval",
     )
 
-    s = sub.add_parser("accept-review", parents=[plan_parent], help="Validate reviewer JSON against objective counts & emit sibling sweeps on failure")
+    s = sub.add_parser("accept-review", parents=[plan_parent], help="Validate reviewer JSON against objective counts (runs sibling-sweep automatically on failure; takes 2 args: <phase_id> <review_json>)")
     s.add_argument("phase_id")
     s.add_argument("review_json")
 
@@ -2630,6 +2646,12 @@ def main() -> None:
     s.add_argument("--markdown", action="store_true", help="Emit a PR-ready Markdown summary table instead of JSON")
 
     args = p.parse_args()
+    target_cwd = (getattr(args, "sub_cwd", "") or getattr(args, "top_cwd", "") or "").strip()
+    if target_cwd:
+        cwd_path = Path(target_cwd).expanduser().resolve()
+        if not cwd_path.is_dir():
+            _fail(f"Working directory not found: {cwd_path}", exit_code=2)
+        os.chdir(cwd_path)
     dispatch = {
         "lint-plan": cmd_lint_plan,
         "compile-manifest": cmd_compile_manifest,

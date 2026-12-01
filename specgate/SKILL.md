@@ -109,7 +109,7 @@ Spawn a **fresh, read-only reviewer subagent** with zero implementation history,
 
 | Harness | How to spawn fresh read-only reviewer |
 |---|---|
-| **omp** | `task` tool with `agent: "reviewer"`, task = `"Read <packet_file>, apply skill://reviewer in targeted phase-diff mode, and write the JSON report to <expected_review_json>."` |
+| **omp** | `task` tool with `agent: "reviewer"`, narrow `solutionSpace` (e.g. `"targeted N-file phase diff audit"` so small diffs stay ~1–2 min), task = `"Read <packet_file>, apply skill://reviewer in targeted phase-diff mode, and write the JSON report to <expected_review_json>."` |
 | **Claude Code** | `Agent` tool (fresh context, read-only on source), task = same instruction |
 
 ### Step 5: Enforce Review Gate & Class-Wide Sibling Sweep
