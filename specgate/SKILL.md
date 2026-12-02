@@ -63,7 +63,7 @@ flowchart TD
    ```bash
    python3 <skill-dir>/sg.py compile-manifest plan.md --out .specgate/contracts.json
    ```
-   *(If you already have a standalone JSON manifest, run `sg.py validate-manifest <path>` instead.)*
+   *(If you already have a standalone JSON manifest, run `sg.py validate-manifest <path>` instead. Recompiling `contracts.json` mid-plan is safe as long as closed phase IDs are not renamed — `sg.py` reloads the manifest dynamically.)*
 ### Step 1: Initialize & Start Phase
 ```bash
 python3 <skill-dir>/sg.py init <plan-name> \
@@ -80,7 +80,7 @@ python3 .specgate/sg.py start-phase <phase-id>
 - **If `execution_mode: "direct"`:** Implement directly in the main session. Read both halves of every contract before editing. Write real seam + negative-boundary tests (never isolated mocks or static-markup-only tests for interactive flows).
 - **If `execution_mode: "swarm"`:** First land and enable `mechanical_oracle_cmd`, verify it flags every target file, then dispatch parallel workers on strictly disjoint files until the oracle exits `0`.
 - **Pre-Review Self-Audit** before committing: (1) zero stubs/placeholders/hardcoded `0`/`[]` or synthetic fallback data, (2) verify every SQL table/column/field name against actual schema/DDL/types, (3) wire both visual rendering and interactive handler guards, (4) confirm every new symbol has a real non-test caller affecting runtime/rendered behavior (no `void x;` or no-op ternaries), and (5) run real component/handler tests (not isolated helper copies).
-- Iterate with targeted local tests (or run `sg.py check-phase` on your uncommitted worktree) until green, then commit the phase cleanly before running `sg.py check-phase` + `sg.py review-packet`.
+- Iterate with targeted local tests and run code formatters (e.g. `gofmt`, `prettier`, `ruff format`) before committing, then commit cleanly and run `sg.py check-phase` once before `sg.py review-packet`.
 
 ### Step 3: Run Hard-Fail Mechanical Gate
 ```bash

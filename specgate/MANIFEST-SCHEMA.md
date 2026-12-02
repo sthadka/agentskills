@@ -80,6 +80,7 @@ Embed a fenced ```` ```specgate ```` JSON block anywhere in `plan.md`; `compile-
 
 ### Common Patterns
 - **Multi-phase producer → consumer:** When Phase N builds a pure module (`commentTree.ts`) and Phase N+1 wires it into the app (`ActivityStream.tsx`), use `Consume: \`buildCommentTree\` (>=1 file, min_occurrences: 2)` in Phase N and `(>=2 files)` in Phase N+1.
+- **Inferred return types & facade wrappers in `Consume:`:** List entry-point functions or CLI symbols in `Consume:` rather than inferred return-struct types (e.g. Go `res, err := RunScenario(...)`), or use `regex` alternation (`Consume: \`Helper\|Facade\` (>=2 files, regex)`) when callers go through a wrapper.
 - **UI `live_smoke_cmd`:** Point `Live:` at a fast headless/HTTP check (e.g. `node scripts/smoke-ui.mjs` navigating changed routes and asserting 0 `pageerror` / 0 `console.error`, or `curl -sf http://localhost:5173/health`) so `check-phase` verifies the real rendered surface.
 - **Read-only toolchain gates (fast-first):** Order `Gate:` fast-checks-first (`typecheck && lint && unit tests && build`) and prefer read-only lockfile flags (e.g. `pnpm --frozen-lockfile`) so checks fail fast and never dirty `pnpm-lock.yaml`.
 - **Pre-existing unrelated typecheck errors on `main`:** Never drop `typecheck` from `Gate:` — filter compiler diagnostics to phase-touched paths (e.g. `tsc --noEmit | grep -E '^(src/touched/|src/other\.ts)' && exit 1 || true`) so touched files keep static typechecking.

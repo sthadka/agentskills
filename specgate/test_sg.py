@@ -1393,3 +1393,22 @@ class TestFeedbackImprovements:
         assert code_pkt == 0
         pkt_text = (wt / pkt["packet_file"]).read_text()
         assert f"Working directory: `{wt.resolve()}`" in pkt_text
+
+    def test_actionable_keys_appear_first_in_stdout_json(self, repo: Path):
+        """failures/blocking_findings/checklist MUST appear before verbose dirty-file/sweep keys."""
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "false",
+                "requirements": [{"id": "REQ-1", "summary": "Key order check"}],
+            }]
+        })
+        assert sg(repo, ["init", "ko", "--manifest", ".specgate/contracts.json"])[0] == 0
+        _, st = sg(repo, ["start-phase", "p1"])
+        st_keys = list(st.keys())
+        assert st_keys.index("checklist") < st_keys.index("baseline_dirty_files")
+
+        _, chk = sg(repo, ["check-phase", "p1"])
+        chk_keys = list(chk.keys())
+        assert chk_keys.index("failures") < chk_keys.index("ignored_dirty_files")
+        assert chk_keys.index("failures") < chk_keys.index("checks")

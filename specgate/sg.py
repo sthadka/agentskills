@@ -1359,11 +1359,11 @@ def cmd_start_phase(args: argparse.Namespace) -> None:
         "ok": True,
         "phase": args.phase_id,
         "execution_mode": phase.get("execution_mode", "direct"),
-        "start_sha": pstate["start_sha"],
-        "baseline_dirty_files": sorted((pstate.get("baseline_dirty") or {}).keys()),
         "max_files": phase.get("max_files", 15),
         "requirements": [r["id"] for r in phase["requirements"]],
         "checklist": checklist,
+        "start_sha": pstate["start_sha"],
+        "baseline_dirty_files": sorted((pstate.get("baseline_dirty") or {}).keys()),
     })
 
 
@@ -1695,15 +1695,15 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
         {
             "ok": passed,
             "phase": args.phase_id,
+            "failure_count": len(failures),
+            "failures": failures,
+            "warnings": warnings,
             "head_sha": head,
             "changed_non_test_files": len(changed_prod_files),
             "changed_asset_files": len(changed_asset_files),
             "changed_test_files": len(changed_test_files),
             "blocking_dirty_files": post_dirty_info["blocking"],
             "ignored_dirty_files": post_dirty_info["ignored"],
-            "failure_count": len(failures),
-            "failures": failures,
-            "warnings": warnings,
             "checks": checks,
         },
         exit_code=0 if passed else 1,
@@ -2223,14 +2223,7 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
     payload: dict[str, Any] = {
         "ok": accepted,
         "phase": args.phase_id,
-        "reviewed_sha": head,
-        "score": score,
-        "severity_counts": sev_counts,
-        "untraced_requirements": untraced,
-        "non_pass_requirements": non_pass_reqs,
         "reasons": reasons,
-        "fix_cycles": pstate["fix_cycles"],
-        "max_fix_cycles": max_fix_cycles,
     }
     if not accepted:
         sweep_hits_by_id = {s.get("finding_id"): s.get("match_count", 0) for s in sibling_sweep}
@@ -2255,6 +2248,7 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
                 entry["matches_truncated"] = True
             preview_sweep.append(entry)
         escalate = pstate["fix_cycles"] > max_fix_cycles
+        payload["blocking_findings"] = blocking_findings
         payload["escalate_to_user"] = escalate
         if repeat_files:
             payload["repeat_files"] = repeat_files
@@ -2270,9 +2264,17 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
                 "(2) split the stuck requirement into a follow-up phase, or "
                 "(3) resolve spec conflict + `review-packet --force-cycle`."
             )
-        payload["blocking_findings"] = blocking_findings
         payload["sibling_sweep_file"] = sweep_rel
         payload["sibling_sweep"] = preview_sweep
+    payload.update({
+        "reviewed_sha": head,
+        "score": score,
+        "severity_counts": sev_counts,
+        "untraced_requirements": untraced,
+        "non_pass_requirements": non_pass_reqs,
+        "fix_cycles": pstate["fix_cycles"],
+        "max_fix_cycles": max_fix_cycles,
+    })
     _out(payload, exit_code=0 if accepted else 1)
 
 
