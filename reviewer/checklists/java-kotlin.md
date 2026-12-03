@@ -11,3 +11,4 @@ Apply when `pom.xml`, `build.gradle`, `build.gradle.kts`, or `.java`/`.kt` sourc
 | JV5 | Dependency injection & lifecycle (Spring/Guice/Koin): constructor injection preferred over field injection; no request-scoped state stored in singleton beans; `@Transactional` proxy pitfalls avoided (self-invocation) | High |
 | JV6 | Equality & hashing: `equals`/`hashCode` contracts consistent (watch JPA entities and mutable keys in maps/sets) | Medium |
 | JV7 | Logging via SLF4J/Logback with parameterized messages (no `System.out.println` or string concatenation inside debug logs) | Low |
+| JV8 | Modern Java / idiomatic Kotlin leverage: prefer Java records, sealed interfaces, pattern matching, and Stream/`Optional`/collection factories (when target JDK permits) or Kotlin data/sealed classes, scope/collection functions, and default arguments over verbose POJO/builder/overload ceremony and hand-rolled imperative loops | Medium |

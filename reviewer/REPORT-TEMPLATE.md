@@ -238,5 +238,5 @@ Default weights above (see CHECKLIST-CATALOG.md for module → category mapping)
 ## Appendix D: Checklist Summary
 | Module | Passed | Failed | N/A (reason) |
 |--------|--------|--------|--------------|
-| {C, S, U, T, A, P, D, GO, ...} | {comma-separated IDs} | {comma-separated IDs} | {ID (reason), or "—"} |
+| {C, S, U, E, T, A, P, D, GO, ...} | {comma-separated IDs} | {comma-separated IDs} | {ID (reason), or "—"} |
 ```

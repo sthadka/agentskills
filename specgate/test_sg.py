@@ -1473,3 +1473,53 @@ class TestFeedbackImprovements:
         assert r_md.returncode == 0
         assert "#### Deferred Findings (Accepted Medium)" in r_md.stdout
         assert "Add explicit timeout" in r_md.stdout
+
+    def test_review_packet_economy_convention_guidance_and_test_sibling_sweep(self, repo: Path):
+        """review-packet includes module E/subtraction/neighbor guidance and sibling_sweep covers test files for test findings."""
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Add guard"}],
+            }]
+        })
+        assert sg(repo, ["init", "eco", "--manifest", ".specgate/contracts.json", "--max-medium", "0"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+
+        (repo / "src").mkdir()
+        (repo / "src" / "guard.ts").write_text("export const ok = (x: number) => x > 0;\n")
+        (repo / "src" / "a.test.ts").write_text("expect(mockFn).toHaveBeenCalledWith(1);\n")
+        (repo / "src" / "b.test.ts").write_text("expect(mockFn).toHaveBeenCalledWith(2);\n")
+        _git(repo, "add", "src/")
+        _git(repo, "commit", "-q", "-m", "add guard and bloated mock tests")
+
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        code_pkt, pkt = sg(repo, ["review-packet", "p1"])
+        assert code_pkt == 0
+        pkt_text = (repo / pkt["packet_file"]).read_text()
+        assert "Universal `C, S, U, E, T, A, P, D`" in pkt_text
+        assert "1–2 untouched sibling source/test files" in pkt_text
+        assert "Subtraction, convention & idiom audit" in pkt_text
+        assert "simplicity | convention | idiom | perf" in pkt_text
+
+        rev = repo / pkt["expected_review_json"]
+        rev.write_text(json.dumps({
+            "phase_id": "p1",
+            "reviewed_sha": pkt["reviewed_sha"],
+            "modules_applied": ["C", "S", "U", "E", "T", "A", "P", "D", "TS"],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "src/guard.ts:1"}],
+            "findings": [{
+                "id": "F1",
+                "severity": "medium",
+                "category": "test",
+                "file": "src/a.test.ts:1",
+                "issue": "T11 tautological mock wiring assertion instead of observable return value",
+                "recommendation": "Assert ok(1) === true directly in existing table test",
+                "sibling_pattern": r"toHaveBeenCalledWith\(",
+                "scope_paths": ["src/"],
+            }],
+            "summary": "Tautological mock-wiring tests across suite.",
+        }))
+        code_acc, acc = sg(repo, ["accept-review", "p1", str(rev)])
+        assert code_acc == 1
+        assert acc["sibling_sweep"][0]["match_count"] == 2

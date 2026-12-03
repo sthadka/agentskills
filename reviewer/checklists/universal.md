@@ -6,6 +6,7 @@ Always load this file. Mark checks `N/A (reason)` rather than failing when a che
 - [C: Correctness, State & Concurrency](#c-correctness-state--concurrency)
 - [S: Security](#s-security)
 - [U: Code Quality](#u-code-quality)
+- [E: Economy, Simplicity & Proportionality](#e-economy-simplicity--proportionality)
 - [T: Testing & Seams](#t-testing--seams)
 - [A: Architecture](#a-architecture)
 - [P: Production Readiness](#p-production-readiness)
@@ -24,6 +25,7 @@ Always load this file. Mark checks `N/A (reason)` rather than failing when a che
 | C5 | Retries, timeouts, and backpressure bounded: external calls have explicit timeouts, non-idempotent writes are not blindly retried, and queues/buffers/caches have size bounds | High |
 | C6 | Failure modes & fallbacks are honest: errors are not silently converted into misleading defaults, empty results, or fake success | High |
 | C7 | Ordering & determinism: logic does not depend on unspecified iteration order, wall-clock monotonicity without guard, or racy initialization | Medium |
+| C8 | Algorithmic & allocation hygiene: no accidental $O(n^2)$ lookups inside loops, per-call regex/schema compilation in hot paths, redundant deep copies/object spreads per iteration, or serialized I/O inside loops where batching/bounded concurrency applies (escalate to `High` on unbounded/user-controlled inputs; defer DB N+1 to `DB` and Rust `.clone()` to `RS6`) | Medium |
 
 ## S: Security
 
@@ -51,6 +53,15 @@ Always load this file. Mark checks `N/A (reason)` rather than failing when a che
 | U7 | Consistent naming conventions (casing, verb/noun forms, domain terminology) across the codebase | Low |
 | U8 | Logging uses appropriate levels and structured fields for services/daemons (`N/A` for human-formatted interactive CLI output) | Medium |
 
+## E: Economy, Simplicity & Proportionality
+
+| ID | Check | Default Severity |
+|----|-------|-----------------|
+| E1 | Proportionality & conciseness ("could this be simpler?"): implementation size and ceremony match the behavioral change; flag verbose state tracking, multi-layer indirection, or 50-line imperative scaffolding where a direct expression, data table, or stdlib call achieves the same guarantees | Medium |
+| E2 | No shallow abstractions or speculative generality (YAGNI): flag single-caller pass-through helpers, single-implementation interfaces/factories/builders, unrequested config flags/options, and backwards-compatibility shims/aliases for unshipped or internal-only changes | Medium |
+| E3 | No impossible-state paranoia: flag redundant runtime type/null guards on trusted internal types, defensive catch-and-fallback blocks that mask invariants guaranteed upstream, or dead branches for states the type system/caller contract already forbids (validate at trust boundaries per `S8`/`TS3`, not at every internal hop) | Medium |
+| E4 | Scope discipline & minimal churn *(diff mode; `N/A` in full-repo audit)*: flag unrequested drive-by refactors, unrelated symbol renames, gratuitous dependency additions, or formatting sweeps mixed into a focused bugfix or feature diff | Medium |
+
 ## T: Testing & Seams
 
 | ID | Check | Default Severity |
@@ -64,6 +75,8 @@ Always load this file. Mark checks `N/A (reason)` rather than failing when a che
 | T7 | Race/concurrency/sanitizer detection enabled in test suite or CI where supported by the language (`N/A` if single-threaded/unsupported) | High |
 | T8 | Test helpers use framework conventions for accurate failure locations (`t.Helper()`, pytest fixtures/assert rewrite, etc.) | Low |
 | T9 | Unit vs integration/e2e tests are clearly separated (directories, markers, build tags, or scripts) | Low |
+| T10 | Test economy & fixture/table reuse: test volume is proportional to the behavioral delta; flag spinning up hundreds of lines of bespoke harnesses or near-duplicate test functions for a small/one-line change when adding rows to an existing table-driven/parameterized test (`t.Run`, `pytest.mark.parametrize`, `it.each`) or shared fixture suffices | Medium |
+| T11 | Signal-dense, non-tautological assertions: flag zero-signal tests that assert mock call wiring instead of observable outputs/state, grep source text, duplicate the implementation formula inside expected values, or test compiler/framework guarantees rather than unit behavior | Medium |
 
 ## A: Architecture
 
@@ -71,9 +84,10 @@ Always load this file. Mark checks `N/A (reason)` rather than failing when a che
 |----|-------|-----------------|
 | A1 | Clear separation of concerns: transport/CLI/UI layer, domain/business logic, persistence, and external adapters are cleanly bounded | Medium |
 | A2 | Acyclic, inward-flowing dependencies: no circular imports; core domain/models do not depend on outer transport or infrastructure details | High |
-| A3 | External integrations sit behind focused adapter/client interfaces rather than leaking SDK/wire details through business logic | Medium |
+| A3 | External third-party/network integrations sit behind focused adapter/client boundaries rather than leaking SDK/wire details through business logic (do not wrap internal modules in 1:1 interfaces; see `E2`) | Medium |
 | A4 | Configuration and secret loading are centralized at composition boundaries, not scattered via ad-hoc env reads or hardcoded URLs in domain code | Medium |
 | A5 | Extensibility & blast radius: common changes (adding a handler, provider, or command) do not require invasive edits across unrelated modules | Low |
+| A6 | Codebase conventions & helper reuse (no "second convention"): changes follow established repository patterns for error handling, validation, data access, state management, logging, and test layout, reusing existing internal utilities instead of inventing a parallel convention or duplicate helper (escalate to `High` when duplicating security/auth/transaction helpers) | Medium |
 
 ## P: Production Readiness
 

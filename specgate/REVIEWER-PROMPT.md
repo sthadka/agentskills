@@ -8,18 +8,22 @@ SpecGate does **not** duplicate tech-stack review checklists. Instead, every pha
 
 1. **Fresh context, read-only:** The reviewer is spawned with ZERO implementation history and must never modify repository source files.
 2. **Load `reviewer/SKILL.md` + `reviewer/CHECKLIST-CATALOG.md`:**
-   - Select ONLY the checklist modules relevant to the languages/frameworks touched by `git diff <start_sha>..HEAD` (Universal `U, T, P, A, D` + matching Language/Framework/Infra modules).
+   - Select ONLY the checklist modules relevant to the languages/frameworks touched by `git diff <start_sha>..HEAD` (Universal `C, S, U, E, T, A, P, D` + matching Language/Framework/Infra modules).
 3. **Targeted scope (phase diff + seams only):**
    - Inspect `git diff <start_sha>..HEAD` completely, reading changed files bottom-up (models → logic → handlers/UI → tests).
-   - Read every `counterpart_files` entry listed in the review packet (the other half of any parser/serializer, token/consumer, event/listener, or overlay contract).
-   - Do **not** spend tokens auditing untouched legacy modules outside the phase diff unless they directly interact with a changed contract.
+   - Read every `counterpart_files` entry listed in the review packet (the other half of any parser/serializer, token/consumer, event/listener, or overlay contract), plus **1–2 untouched sibling source and test files** in the same package/directory (when present) to anchor local conventions, existing helpers, and parameterized/table test patterns.
+   - Do **not** spend tokens auditing unrelated subsystems outside the phase diff unless they directly interact with a changed contract.
    - If the review packet includes a `Shared Worktree Context` section listing excluded unrelated dirty files, do NOT audit those files; verify the phase strictly from `git diff <start_sha>..HEAD` + `counterpart_files`, and file a finding if the phase diff depends on any uncommitted file or symbol listed there.
-4. **Verify real test assertions (no isolated-helper or SSR-only blindspots):**
+4. **Verify real test assertions & test economy (no mocked islands, SSR blindspots, or test bloat):**
    - For every `counterparts` and `negative_boundaries` item in the review packet, read the test code.
    - If a test mocks away one side of a declared counterpart seam, file a finding.
    - If interactive UI, keyboard, or async behavior has only static/SSR markup tests, file a finding.
    - If a declared negative boundary has no explicit assertion, file a finding.
-5. **Write actionable, unambiguous findings (no vague recommendations):**
+   - Check test proportionality and signal density (`T10`–`T11`): flag hundreds of lines of bespoke harnesses or repetitive tests for a small/one-line change when rows in an existing table/parameterized test or shared fixture suffice, and flag tautological assertions (mock-wiring checks, source-text greps, duplicated implementation formulas).
+5. **Apply the subtraction, convention & idiom check (`E`, `A6`, `C8`, language modules):**
+   - Ask: *"Could any new helper, wrapper, interface, defensive branch, or test suite in this diff be deleted or collapsed into an existing repo helper, stdlib call, or table test with zero loss of guarantees?"*
+   - Flag disproportionate ceremony or shallow abstractions (`E1`–`E2`), redundant runtime checks/fallbacks for impossible internal states (`E3`), unrequested drive-by churn (`E4`), introducing a second convention or reinventing an existing repo utility (`A6`), unidiomatic hand-rolled stdlib logic (`GO11`/`TS10`/`PY10`/`RS9`/`JV8`), and $O(n^2)$/hot-loop allocation hazards (`C8`).
+6. **Write actionable, unambiguous findings (no vague recommendations):**
    - State the concrete failure first (`file:line` + observed behavior vs required behavior).
    - Write `recommendation` as short active-voice imperatives (one fix action per sentence), naming exact symbols and any counterpart file that must stay aligned.
    - Include an explicit `Do not ...` guardrail when a naive fix could cause a regression.
@@ -48,6 +52,6 @@ Pass/fail is determined **strictly by discrete counts** — never by uncalibrate
 |---|---|---|
 | `critical` | Data loss, security vulnerability, crash, broken primary flow, or core regression | **YES** |
 | `high` | Violation of a spec `MUST` / `MUST NOT` (`PARTIAL`/`MISSING` requirement), race condition, cross-entity corruption, or producer↔consumer seam mismatch | **YES** |
-| `medium` | Unjustified deviation from a `SHOULD` / `SHOULD NOT`, edge-case bug, concurrent rollback flaw, missing sibling guard, or weak/isolated test masking real behavior | **YES if count > `max_medium`** |
+| `medium` | Unjustified deviation from a `SHOULD` / `SHOULD NOT`, edge-case bug, concurrent rollback flaw, missing sibling guard, weak/isolated or bloated/tautological tests (`T10`–`T11`), disproportionate ceremony/speculative abstraction (`E1`–`E4`), second-convention drift or reinvented repo helper (`A6`), unidiomatic hand-rolled stdlib logic, or localized $O(n^2)$/allocation hazard (`C8`) | **YES if count > `max_medium`** |
 | `low` | Minor polish / edge case (omitting an RFC 2119 `MAY` item is never `high`/`medium`) | No |
 | `info` | Observation / non-blocking note | No |

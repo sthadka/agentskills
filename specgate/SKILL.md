@@ -79,7 +79,7 @@ python3 .specgate/sg.py start-phase <phase-id>
 ### Step 2: Implement the Phase
 - **If `execution_mode: "direct"`:** Implement directly in the main session. Read both halves of every contract before editing. Write real seam + negative-boundary tests (never isolated mocks or static-markup-only tests for interactive flows).
 - **If `execution_mode: "swarm"`:** First land and enable `mechanical_oracle_cmd`, verify it flags every target file, then dispatch parallel workers on strictly disjoint files until the oracle exits `0`.
-- **Pre-Review Self-Audit** before committing: (1) zero stubs/placeholders/hardcoded `0`/`[]` or synthetic fallback data, (2) verify every SQL table/column/field name against actual schema/DDL/types, (3) wire both visual rendering and interactive handler guards, (4) confirm every new symbol has a real non-test caller affecting runtime/rendered behavior (no `void x;` or no-op ternaries), and (5) run real component/handler tests (not isolated helper copies).
+- **Pre-Review Self-Audit** before committing: (1) zero stubs/placeholders/hardcoded `0`/`[]` or synthetic fallback data, (2) verify every SQL table/column/field name against actual schema/DDL/types, (3) wire both visual rendering and interactive handler guards, (4) confirm every new symbol has a real non-test caller affecting runtime/rendered behavior (no `void x;` or no-op ternaries), (5) run real component/handler tests (not isolated helper copies), and (6) **economy & convention check** — reuse existing codebase helpers/conventions (`A6`), stdlib idioms, and existing parameterized/table test suites (`T10`) instead of inventing shallow wrappers (`E1`–`E3`) or hundreds of lines of bespoke test scaffolding for a small change.
 - Iterate with targeted local tests and run code formatters (e.g. `gofmt`, `prettier`, `ruff format`) before committing, then commit cleanly and run `sg.py check-phase` once before `sg.py review-packet`.
 
 ### Step 3: Run Hard-Fail Mechanical Gate
@@ -102,9 +102,9 @@ Exceeding `max_files` emits a **warning** (not a hard block) that is forwarded i
 python3 .specgate/sg.py review-packet <phase-id>
 ```
 Spawn a **fresh, read-only reviewer subagent** with zero implementation history, pointing it at `.specgate/<plan>/review-packet-<phase-id>.md`. The packet instructs the reviewer to:
-- Load **`reviewer/SKILL.md` + `reviewer/CHECKLIST-CATALOG.md`** and select only the stack modules relevant to this phase's diff.
-- Inspect `git diff <start_sha>..HEAD` + every declared `counterpart_files` (targeted to the phase — never a slow whole-repo audit). On fix cycles (`accept-review` followed by new commits), `review-packet` automatically adds a `Fix-Cycle Delta Context` section with `git diff <prev_reviewed_sha>..HEAD` + prior findings so round 2+ focuses on the delta instead of re-auditing unchanged files.
-- Audit real test assertions against every declared `counterparts` seam and `negative_boundaries` item.
+- Load **`reviewer/SKILL.md` + `reviewer/CHECKLIST-CATALOG.md`** and select only the stack modules relevant to this phase's diff (Universal `C, S, U, E, T, A, P, D` + touched stack modules).
+- Inspect `git diff <start_sha>..HEAD` + every declared `counterpart_files` + 1–2 sibling files in the same package (targeted to the phase — never a slow whole-repo audit). On fix cycles (`accept-review` followed by new commits), `review-packet` automatically adds a `Fix-Cycle Delta Context` section with `git diff <prev_reviewed_sha>..HEAD` + prior findings so round 2+ focuses on the delta instead of re-auditing unchanged files.
+- Audit real test assertions and test proportionality (`T10`–`T11`) against every declared `counterparts` seam and `negative_boundaries` item, plus run the subtraction/convention/idiom check (`E`, `A6`, `C8`, language idioms).
 - Write the strict JSON report to `expected_review_json` (including `sibling_pattern` + `scope_paths` for every finding).
 
 | Harness | How to spawn fresh read-only reviewer |

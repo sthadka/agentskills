@@ -13,3 +13,4 @@ Apply when `tsconfig.json`, `package.json`, or `.ts`/`.tsx`/`.js`/`.mjs`/`.cjs` 
 | TS7 | Module & dependency hygiene: `dependencies` vs `devDependencies` separated accurately; no accidental ESM/CJS interop hazards or phantom transitive imports | Low |
 | TS8 | Linter & typecheck enforced in CI (ESLint/Biome + `tsc --noEmit`) | Medium |
 | TS9 | No stray `console.log`/debug output in production server/library code (`N/A` for CLI stdout output) | Low |
+| TS10 | Idiomatic TypeScript/JS, discriminated unions & built-ins: model mutually exclusive states with discriminated unions rather than boolean-flag/nullable-field soup *(TS only)*; prefer platform/ES built-ins (`URL`/`URLSearchParams`, `Map`/`Set`, `Object.groupBy`, `structuredClone`, array combinators) over hand-rolled parsers, clone helpers, or class-heavy ceremony where plain functions/types fit | Medium |

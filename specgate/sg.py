@@ -2023,7 +2023,7 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
 You are an **independent, read-only adversarial code reviewer** with ZERO prior implementation context. Assume the phase implementation has spec gaps, seam bugs, or missing negative tests until proven otherwise by code and tests.
 
 ## Methodology (Compose with the `reviewer` Skill)
-1. **Load the `reviewer` skill (`skill://reviewer` / `reviewer/SKILL.md` + `reviewer/CHECKLIST-CATALOG.md`)** and select ONLY the checklist modules matching the tech stack touched by this phase's diff (Universal `U, T, P, A, D` + relevant Language/Framework/Infra modules).
+1. **Load the `reviewer` skill (`skill://reviewer` / `reviewer/SKILL.md` + `reviewer/CHECKLIST-CATALOG.md`)** and select ONLY the checklist modules matching the tech stack touched by this phase's diff (Universal `C, S, U, E, T, A, P, D` + relevant Language/Framework/Infra modules).
 2. **Targeted scope (do NOT audit unrelated untouched code):**
    - Working directory: `{root}` (run all `git` and read commands here)
    - Diff range: `git diff {start_sha}..{head}`
@@ -2031,17 +2031,21 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
 {chr(10).join(f'     - `{f}`' for f in changed) if changed else '     - (none)'}
    - Spec doc: `{state.get('spec') or '(see phase requirements below)'}`
    - Invariants doc: `{state.get('invariants') or '(none declared)'}`
-   - Read changed files bottom-up (models -> logic -> handlers/UI -> tests) **plus** every declared counterpart seam file.
+   - Read changed files bottom-up (models -> logic -> handlers/UI -> tests) **plus** every declared counterpart seam file and 1–2 untouched sibling source/test files in the same package/directory (when present, to anchor local conventions, existing helpers, and table/fixture test patterns).
 3. **Read-only:** Do not edit repository source files. Write ONLY the JSON report to `{os.path.relpath(review_out_path, root)}`.
-4. **Seam & test-realism audit:**
+4. **Seam, test-realism & test-economy audit (`T3`–`T4`, `T10`–`T11`):**
    - For every declared counterpart seam and negative boundary below, inspect the actual test assertions.
    - If a test mocks away one side of a seam, uses static/SSR markup where interactive DOM/async behavior changed, or omits a declared negative boundary, file a finding.
+   - Flag disproportionate test bloat (`T10` — hundreds of lines of bespoke harnesses or repetitive test boilerplate for a small/one-line change when rows in an existing table/parameterized test or shared fixture suffice) and tautological assertions (`T11` — asserting mock call wiring, grepping source text, or duplicating implementation formulas).
    - Check every async callback, timer, listener, and background worker in the diff for stale-target overwrites and overlapping-call rollback bugs.
-5. **Concrete findings & class-wide sibling sweep:**
+5. **Subtraction, convention & idiom audit (`E`, `A6`, `C8`, language modules):**
+   - Ask: *"Could any new helper, wrapper, interface, defensive guard, or test suite in this diff be deleted or collapsed into an existing repo utility, stdlib call, or table test with zero loss of guarantees?"*
+   - Flag disproportionate ceremony or shallow single-caller/single-impl abstractions (`E1`–`E2`), impossible-state checks/fallbacks on trusted internal types (`E3`), unrequested drive-by churn (`E4`), introducing a second convention or reinventing an existing repo helper (`A6`), unidiomatic hand-rolled stdlib logic (`GO11`/`TS10`/`PY10`/`RS9`/`JV8`), and $O(n^2)$/hot-loop allocation hazards (`C8`).
+6. **Concrete findings & class-wide sibling sweep:**
    - Write each `issue` with exact `file:line`, observed behavior, and required behavior.
    - Write each `recommendation` as short active-voice imperatives naming exact symbols and any counterpart file that must stay aligned; add a `Do not ...` guardrail if a naive fix risks a regression.
    - Include `sibling_pattern` and `scope_paths` on every non-unique finding so `sg.py accept-review` sweeps all sibling sites in the module. Target the specific anti-pattern, symbol, or component callsite (e.g. `<IssueListView\\b` or `nextLinkHeaderURL\\(`) — NEVER generic language/framework keywords (`useCallback\\(`, `useEffect\\(`, `if `, `return `).
-6. **Objective pass gate (no float score gating):** Phase passes ONLY if `critical == 0`, `high == 0`, `medium <= {thresholds['max_medium']}`, `untraced == 0`, and `100%` of phase requirements are `PASS` in `traceability`. Optional `score` is telemetry only.
+7. **Objective pass gate (no float score gating):** Phase passes ONLY if `critical == 0`, `high == 0`, `medium <= {thresholds['max_medium']}`, `untraced == 0`, and `100%` of phase requirements are `PASS` in `traceability`. Optional `score` is telemetry only.
 {delta_block}{gate_block}{warn_block}{harness_block}{shared_wt_block}
 ## Phase Requirements to Trace (EVERY ID must appear in `traceability`)
 {chr(10).join(req_lines)}
@@ -2051,7 +2055,7 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
 {{
   "phase_id": "{args.phase_id}",
   "reviewed_sha": "{head}",
-  "modules_applied": ["U", "T", "P", "A", "D"],
+  "modules_applied": ["C", "S", "U", "E", "T", "A", "P", "D"],
   "score": 4.7,
   "traceability": [
     {{
@@ -2064,7 +2068,7 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
     {{
       "id": "F1",
       "severity": "critical | high | medium | low | info",
-      "category": "spec | bug | race | seam | regression | security | test | architecture",
+      "category": "spec | bug | race | seam | regression | security | test | architecture | simplicity | convention | idiom | perf",
       "file": "path/to/file.ext:42",
       "issue": "Concrete failure description",
       "recommendation": "Exact fix",
@@ -2119,13 +2123,19 @@ def _run_sibling_sweep(root: Path, findings: list[dict[str, Any]], test_globs: l
                 "matches": [],
             })
             continue
+        file_only = str(fnd.get("file", "")).split(":", 1)[0]
         scope_paths = fnd.get("scope_paths") or []
-        if not scope_paths and fnd.get("file"):
-            file_only = str(fnd["file"]).split(":", 1)[0]
+        if not scope_paths and file_only:
             parent = str(Path(file_only).parent)
             scope_paths = [parent] if parent and parent != "." else []
 
-        scoped = [f for f in prod_files if _matches_any_glob(f, scope_paths)]
+        sweep_test_files = (
+            str(fnd.get("category", "")).lower() == "test"
+            or (bool(file_only) and _is_test_file(file_only, test_globs))
+            or (bool(scope_paths) and all(_is_test_file(sp.rstrip("/"), test_globs) for sp in scope_paths))
+        )
+        candidate_files = all_files if sweep_test_files else prod_files
+        scoped = [f for f in candidate_files if _matches_any_glob(f, scope_paths)]
         matches: list[dict[str, Any]] = []
         for rel in scoped:
             txt = _read_text_safe(root / rel)

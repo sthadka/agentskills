@@ -20,14 +20,14 @@ Adversarially explores a codebase (or diff), loads only relevant checklist modul
 
 ### 1a. Determine Review Scope
 - **Full codebase** (default): audit the repository; if >50 source files, prioritize entrypoints, core domain logic, trust boundaries, and high-risk/recent-churn areas, and report exact coverage (`reviewed/total`) plus unaudited directories in the report.
-- **Targeted Diff Mode** (when given an explicit `git diff <base>..HEAD` + `counterpart_files` list — e.g., from a phase gate like SpecGate/TreeFlow or a focused PR): scope discovery, file reads, AND checklist module selection strictly to the touched files and their counterpart seams instead of auditing the entire repo. Skip full-repo 10–15 file sampling and untouched subsystems; read the full diff, every touched file, every declared counterpart/direct caller, and the provided spec/invariants, and tag findings as `diff-introduced` vs `pre-existing`.
+- **Targeted Diff Mode** (when given an explicit `git diff <base>..HEAD` + `counterpart_files` list — e.g., from a phase gate like SpecGate/TreeFlow or a focused PR): scope discovery, file reads, AND checklist module selection strictly to the touched files, their counterpart seams, and **1–2 untouched sibling source/test files in the same package/directory** (to anchor local conventions, existing helpers, and table/fixture test patterns) instead of auditing the entire repo. Skip full-repo 10–15 file sampling and untouched subsystems; read the full diff, every touched file, every declared counterpart/direct caller, 1–2 local sibling files, and the provided spec/invariants, and tag findings as `diff-introduced` vs `pre-existing`.
 - **Design / Architecture or Management / Executive review**: when reviewing design docs/RFCs/ADRs or asked for delivery-health, due-diligence, or executive risk assessment, scope discovery to the design/spec docs plus supporting repo, manifest, CI, and git-history signals (e.g., churn/ownership if available).
 - **Targeted / Spec-only**: focus on the requested directories or spec traceability, and record the narrowed scope in the report header.
 
 Capture `git rev-parse --short HEAD`, current branch, and whether the working tree is dirty.
 
 ### 1b. Codebase Discovery
-In **Full codebase** mode, read at least 10–15 representative files before proceeding. In **Targeted Diff Mode**, skip full-repo sampling and inspect only the diff, touched files, declared `counterpart_files`, and provided spec/invariants. Determine:
+In **Full codebase** mode, read at least 10–15 representative files before proceeding. In **Targeted Diff Mode**, skip full-repo sampling and inspect only the diff, touched files, declared `counterpart_files`, 1–2 untouched neighbor source/test files in the same directory/module (when present, to verify `A6`, `E`, and `T10`), and provided spec/invariants. Determine:
 
 - **Languages & Frameworks** — Check `go.mod`, `package.json`, `tsconfig.json`, `pyproject.toml`, `Cargo.toml`, `pom.xml`, `build.gradle`, `build.gradle.kts`, etc. Identify ALL languages in polyglot repos, plus web/ORM/testing/async/queue/CLI frameworks.
 - **Project Structure** — Source directories, entry points (`main`, `index`, `app`, CLI commands), and test layout/framework.
@@ -65,7 +65,8 @@ Read in bottom-up order (dependencies before dependents), or modified files + co
 For each selected checklist module:
 - Evaluate every applicable check; mark genuinely inapplicable checks `N/A (reason)` and passing checks as passed (for Appendix D).
 - **Audit two-sided seams:** For every parser↔serializer, API↔client, schema↔migration, token↔consumer, emitter↔listener, or guard↔overlay pair, read BOTH sides and verify tests exercise them together without mocking away the counterpart.
-- **Audit test realism:** Check for "anti-island" mocked-out tests and missing negative-boundary tests (proving valid inputs/paths are NOT falsely suppressed, blocked, or clobbered).
+- **Audit test realism & economy:** Check for "anti-island" mocked-out tests (`T3`), missing negative-boundary tests (`T4` — proving valid inputs/paths are NOT falsely suppressed, blocked, or clobbered), disproportionate test bloat (`T10` — e.g., hundreds of lines of bespoke setup/duplicate tests for a tiny behavioral change instead of extending an existing parameterized/table test or fixture), and tautological/zero-signal assertions (`T11`).
+- **Run the subtraction, convention & idiom test (`E`, `A6`, `C8`, language idioms):** Ask *"Is this as simple, concise, and idiomatic as it can be without losing guarantees?"* Flag shallow single-caller wrappers or speculative interfaces (`E1`–`E2`), impossible-state defensive checks on trusted internal types (`E3`), drive-by churn (`E4`), second conventions or reinvented repo utilities (`A6`), hand-rolled loops/parsers where stdlib or language idioms exist (`GO11`/`TS10`/`PY10`/`RS9`/`JV8`), and $O(n^2)$/allocation hazards (`C8`).
 - **Sibling sweep:** When you find any repeatable defect (missing guard, unvalidated input, unchecked error, unsafe query, stale closure), grep the surrounding module/codebase and record total occurrence count plus all affected `file:line` sites.
 - **Project-specific anti-patterns** *(Full codebase mode — skip in Targeted Diff / JSON-only gate runs)*: Identify 5–15 concrete anti-patterns tied to this repo's stack and architecture; check every relevant file and record `FOUND (file:line)` or `NOT FOUND` for Appendix B.
 
@@ -128,6 +129,6 @@ When invoked as a fresh-context phase reviewer by an automated gate:
 | File | Purpose | Load during |
 |------|---------|-------------|
 | [CHECKLIST-CATALOG.md](CHECKLIST-CATALOG.md) | Severity definitions, evaluation rules, Module Selection Matrix, Scorecard mapping | Step 2 |
-| `checklists/universal.md` | Universal modules (`C`, `S`, `U`, `T`, `A`, `P`, `D`) — always load | Step 2 |
+| `checklists/universal.md` | Universal modules (`C`, `S`, `U`, `E`, `T`, `A`, `P`, `D`) — always load | Step 2 |
 | `checklists/<module>.md` | Language, framework, infrastructure & domain modules — load only detected ones | Step 2 |
 | [REPORT-TEMPLATE.md](REPORT-TEMPLATE.md) | Standard report structure, scorecard math, and appendices | Step 5 |

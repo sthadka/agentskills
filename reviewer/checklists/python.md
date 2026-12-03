@@ -13,3 +13,4 @@ Apply when `pyproject.toml`, `setup.py`, `requirements*.txt`, or `.py` source fi
 | PY7 | Timezone-aware UTC datetimes used (`datetime.now(timezone.utc)`) rather than naive `datetime.now()` / deprecated `datetime.utcnow()` | Medium |
 | PY8 | Dependency & tooling hygiene: reproducible lockfile/pinning (`uv`, `poetry`, `pip-tools`, etc.) and linter/formatter (`ruff`, etc.) configured in CI (`N/A` for stdlib-only scripts with zero external deps) | Medium |
 | PY9 | Tests follow project conventions (`pytest` with fixtures, or stdlib `unittest` in zero-dependency projects — do not penalize stdlib `unittest` when intentionally dependency-free) | Low |
+| PY10 | Pythonic idioms & stdlib leverage: prefer `pathlib`, `collections` (`Counter`, `defaultdict`, `deque`), `itertools`, `functools`, `dataclasses`/`Enum`, and comprehensions over hand-rolled loops, manual index tracking (`range(len(x))`), or Java-style getter/setter boilerplate | Medium |
