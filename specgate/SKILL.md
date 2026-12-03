@@ -74,7 +74,7 @@ python3 <skill-dir>/sg.py init <plan-name> \
 
 python3 .specgate/sg.py start-phase <phase-id>
 ```
-**Crash/compaction resume & checklist:** `start-phase` prints the phase's required seam, `Forbid`, and negative-boundary test checklist upfront. `.specgate/<plan-name>/state.json` persists `start_sha`, `checked_sha`, `reviewed_sha`, `end_sha`, and `fix_cycles` on disk — run `python3 .specgate/sg.py status` after any crash or compaction to resume deterministically.
+**Crash/compaction resume, checklist & carry-forward invariants:** `start-phase` prints the phase's required seam, `Forbid`, and negative-boundary test checklist upfront **plus** `carry_forward_invariants` (3–5 resolved Critical/High bug patterns carried forward from prior closed phases so lessons persist across compaction and sibling phases). `.specgate/<plan-name>/state.json` persists `start_sha`, `checked_sha`, `reviewed_sha`, `end_sha`, `gate_duration_sec`, and `fix_cycles` on disk — run `python3 .specgate/sg.py status` after any crash or compaction to resume deterministically.
 
 ### Step 2: Implement the Phase
 - **If `execution_mode: "direct"`:** Implement directly in the main session. Read both halves of every contract before editing. Write real seam + negative-boundary tests (never isolated mocks or static-markup-only tests for interactive flows).
@@ -95,7 +95,7 @@ python3 .specgate/sg.py check-phase <phase-id>
 6. Per-requirement `verify_cmd` (if configured)
 7. Newly added dead-code markers in diff lines (`TODO`/`FIXME`/`@ts-ignore`/`#[allow(dead_code)]`) and optional `live_smoke_cmd`
 
-Exceeding `max_files` emits a **warning** (not a hard block) that is forwarded into `review-packet` to trigger elevated reviewer scrutiny.
+Exceeding `max_files` or regressing `gate_duration_sec` by `>2×` or `>+15s` vs. the previous phase (e.g. leaked child processes or test stalls) emits a **warning** in `check-phase` that is forwarded into `review-packet` for elevated scrutiny.
 
 ### Step 4: Targeted Fresh-Context Review (Powered by `reviewer` Skill)
 ```bash
@@ -103,7 +103,7 @@ python3 .specgate/sg.py review-packet <phase-id>
 ```
 Spawn a **fresh, read-only reviewer subagent** with zero implementation history, pointing it at `.specgate/<plan>/review-packet-<phase-id>.md`. The packet instructs the reviewer to:
 - Load **`reviewer/SKILL.md` + `reviewer/CHECKLIST-CATALOG.md`** and select only the stack modules relevant to this phase's diff (Universal `C, S, U, E, T, A, P, D` + touched stack modules).
-- Inspect `git diff <start_sha>..HEAD` + every declared `counterpart_files` + 1–2 sibling files in the same package (targeted to the phase — never a slow whole-repo audit). On fix cycles (`accept-review` followed by new commits), `review-packet` automatically adds a `Fix-Cycle Delta Context` section with `git diff <prev_reviewed_sha>..HEAD` + prior findings so round 2+ focuses on the delta instead of re-auditing unchanged files.
+- Inspect `git diff <start_sha>..HEAD` + every declared `counterpart_files` + 1–2 sibling files in the same package (targeted to the phase — never a slow whole-repo audit). `review-packet` embeds the verified `check-phase` `HEAD` SHA + command (`Verified Mechanical Gate (at HEAD)` — instructing the reviewer to scope any dynamic `-race`/test checks to `<changed tests>` rather than re-running full package suites) and `Carry-Forward Invariants` from prior phases' resolved Critical/High findings. On fix cycles (`accept-review` followed by new commits), `review-packet` automatically adds a `Fix-Cycle Delta Context` section with `git diff <prev_reviewed_sha>..HEAD` + prior findings so round 2+ focuses on the delta instead of re-auditing unchanged files.
 - Audit real test assertions and test proportionality (`T10`–`T11`) against every declared `counterparts` seam and `negative_boundaries` item, plus run the subtraction/convention/idiom check (`E`, `A6`, `C8`, language idioms).
 - Write the strict JSON report to `expected_review_json` (including `sibling_pattern` + `scope_paths` for every finding).
 
@@ -114,10 +114,10 @@ Spawn a **fresh, read-only reviewer subagent** with zero implementation history,
 
 ### Step 5: Enforce Review Gate & Class-Wide Sibling Sweep
 ```bash
-python3 .specgate/sg.py accept-review <phase-id> .specgate/<plan>/review-<phase-id>.json
+python3 .specgate/sg.py accept-review <phase-id> .specgate/<plan>/review-<phase-id>.json [--pretty]
 ```
-- **Exit `0`:** `0` Critical, `0` High, `<= max_medium` Medium, `100%` requirements `PASS`, and `reviewed_sha == HEAD`. Proceed to Step 6.
-- **Exit `1`:** Prints `blocking_findings` (with `recommendation`) AND runs **`sibling_sweep`** (saved to `sibling-sweep-<phase-id>.json`). Fix **all** Critical, High, and trivial Medium findings + sibling instances in **one batched commit** before returning to Step 3 — `review-packet` hard-fails if any prior blocking finding's file is untouched (pass `--ack-untouched ID=reason` only if fixed in another file or false positive).
+- **Exit `0`:** `0` Critical, `0` High, `<= max_medium` Medium, `100%` requirements `PASS`, and `reviewed_sha == HEAD` (records any accepted Medium/Low items into the follow-up ledger). Proceed to Step 6.
+- **Exit `1`:** Emits a concise `[HIGH] F1 file:line — issue` triage summary (to `stderr` by default, or `stdout` with `--pretty`, plus `triage_summary` at the top of the JSON so findings never truncate) alongside `blocking_findings` and **`sibling_sweep`** (saved to `sibling-sweep-<phase-id>.json`). Fix **all** Critical, High, and trivial Medium findings + sibling instances in **one batched commit** before returning to Step 3 — `review-packet` hard-fails if any prior blocking finding's file is untouched (pass `--ack-untouched ID=reason` only if fixed in another file or false positive).
   - **Cycle 3 pivot:** If `pivot_warning` fires (`repeat_files`), stop patching symptoms — re-read those files and `counterpart_files` from scratch (or dispatch a read-only `scout`) to diagnose the root cause.
   - **Cycle > `max_fix_cycles` (default `5`) hard stop:** `review-packet` exits `1` (`close-phase` stays blocked — never close with bugs). Present the triage payload to the user and pick one: (1) fresh-context fix handoff + `review-packet --force-cycle`, (2) split the stuck requirement into a follow-up phase in `plan.md`, or (3) resolve the spec conflict with the user + `review-packet --force-cycle`.
 
@@ -125,8 +125,9 @@ python3 .specgate/sg.py accept-review <phase-id> .specgate/<plan>/review-<phase-
 ```bash
 python3 .specgate/sg.py close-phase <phase-id>
 python3 .specgate/sg.py status --markdown
+python3 .specgate/sg.py deferred --markdown
 ```
-`close-phase` enforces `checked_sha == reviewed_sha == HEAD` and no uncommitted changes to phase or unacknowledged files, marks the phase `closed`, and unlocks `next_phase`. Use `sg.py status --markdown` for a PR-ready phase summary table.
+`close-phase` enforces `checked_sha == reviewed_sha == HEAD` and no uncommitted changes to phase or unacknowledged files, marks the phase `closed`, unlocks `next_phase`, and surfaces the **Accepted Medium/Low Follow-Up Ledger** (`accepted_followups` per phase, plus `deferred_followup_ledger` across the plan when the final phase closes). Use `sg.py status --markdown` or `sg.py deferred [--markdown]` at handoff to review remaining polish items without grepping JSON files.
 
 ### Shared Worktree Resilience (Unrelated Dirty Files)
 When operating in a shared worktree containing unrelated uncommitted work from the user or another agent:

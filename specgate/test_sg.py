@@ -1523,3 +1523,201 @@ class TestFeedbackImprovements:
         code_acc, acc = sg(repo, ["accept-review", "p1", str(rev)])
         assert code_acc == 1
         assert acc["sibling_sweep"][0]["match_count"] == 2
+
+    def test_five_run3_improvements_duration_carryforward_deferred_and_pretty_triage(self, repo: Path):
+        """Verifies gate_duration_regression, carry_forward_invariants, scoped Verified Mechanical Gate, --pretty/stderr triage, and deferred Medium/Low ledger."""
+        _write_manifest(repo, {
+            "phases": [
+                {
+                    "id": "p1",
+                    "strict_gate_cmd": "python3 -c 'import time; time.sleep(0.15)'",
+                    "requirements": [{"id": "REQ-1", "summary": "Phase 1 lifecycle"}],
+                },
+                {
+                    "id": "p2",
+                    "strict_gate_cmd": "python3 -c 'import time; time.sleep(1.35)'",
+                    "requirements": [{"id": "REQ-2", "summary": "Phase 2 mock-oidc"}],
+                },
+            ]
+        })
+        assert sg(repo, ["init", "run3", "--manifest", ".specgate/contracts.json", "--max-medium", "2"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+
+        (repo / "up.go").write_text("package cmd\nfunc up() {}\n")
+        _git(repo, "add", "up.go")
+        _git(repo, "commit", "-q", "-m", "p1 r1")
+
+        code_c1, chk1 = sg(repo, ["check-phase", "p1"])
+        assert code_c1 == 0
+        assert isinstance(chk1["gate_duration_sec"], float)
+        _, pkt1 = sg(repo, ["review-packet", "p1"])
+        rev1 = repo / pkt1["expected_review_json"]
+
+        # R1 fails with F1 (high) + F2 (high) -> verify concise triage on stderr AND --pretty stdout
+        rev1.write_text(json.dumps({
+            "phase_id": "p1",
+            "reviewed_sha": pkt1["reviewed_sha"],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "up.go:2"}],
+            "findings": [
+                {
+                    "id": "F1",
+                    "severity": "high",
+                    "category": "bug",
+                    "file": "up.go:2",
+                    "issue": "Detached rollback missing state.Save()",
+                    "recommendation": "Persist state.Save() on rollback path",
+                },
+                {
+                    "id": "F2",
+                    "severity": "high",
+                    "category": "race",
+                    "file": "up.go:2",
+                    "issue": "Foreground cleanup defer runs after save",
+                    "recommendation": "Guard cleanup with sync.Once before state.Save()",
+                },
+            ],
+            "summary": "2 lifecycle bugs.",
+        }))
+        r_rej = subprocess.run(
+            ["python3", str(SG_PY), "accept-review", "p1", str(rev1)],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+        )
+        assert r_rej.returncode == 1
+        rej_json = json.loads(r_rej.stdout)
+        assert len(rej_json["triage_summary"]) == 2
+        assert "[HIGH] F1 up.go:2" in r_rej.stderr
+        assert "[HIGH] F2 up.go:2" in r_rej.stderr
+        assert list(rej_json.keys()).index("triage_summary") < list(rej_json.keys()).index("blocking_findings")
+
+        # Fix R1 findings and pass R2 with 1 Medium + 1 Low
+        (repo / "up.go").write_text("package cmd\nfunc up() { /* saved + sync.Once */ }\n")
+        _git(repo, "add", "up.go")
+        _git(repo, "commit", "-q", "-m", "p1 r2 fix")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        _, pkt1_r2 = sg(repo, ["review-packet", "p1"])
+        rev1.write_text(json.dumps({
+            "phase_id": "p1",
+            "reviewed_sha": pkt1_r2["reviewed_sha"],
+            "score": 4.6,
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "up.go:2"}],
+            "findings": [
+                {
+                    "id": "M1",
+                    "severity": "medium",
+                    "category": "bug",
+                    "file": "up.go:2",
+                    "issue": "Ambient ROX_API_TOKEN shadows ROX_API_TOKEN_FILE",
+                    "recommendation": "Prefer explicit token file over ambient env",
+                },
+                {
+                    "id": "L1",
+                    "severity": "low",
+                    "category": "idiom",
+                    "file": "up.go:2",
+                    "issue": "Use slices.Contains instead of manual loop",
+                    "recommendation": "Replace loop with slices.Contains",
+                },
+            ],
+            "summary": "Passed with 1 medium and 1 low follow-up.",
+        }))
+        code_acc1, acc1 = sg(repo, ["accept-review", "p1", str(rev1)])
+        assert code_acc1 == 0
+        assert len(acc1["accepted_followups"]) == 2
+        code_cl1, cl1 = sg(repo, ["close-phase", "p1"])
+        assert code_cl1 == 0
+        assert len(cl1["accepted_followups"]) == 2
+
+        # Start p2 -> carry_forward_invariants auto-injected from p1's resolved High findings (F1, F2)!
+        code_st2, st2 = sg(repo, ["start-phase", "p2"])
+        assert code_st2 == 0
+        assert len(st2["carry_forward_invariants"]) == 2
+        assert "Detached rollback missing state.Save()" in st2["carry_forward_invariants"][0]["summary"]
+
+        (repo / "oidc.go").write_text("package cmd\nfunc oidc() {}\n")
+        _git(repo, "add", "oidc.go")
+        _git(repo, "commit", "-q", "-m", "p2 impl")
+
+        # p2 gate takes ~1.35s vs p1 ~0.15s (>2x AND +1.2s >= 1.0s) -> gate_duration_regression warning!
+        code_c2, chk2 = sg(repo, ["check-phase", "p2"])
+        assert code_c2 == 0
+        assert any(w.get("check") == "gate_duration_regression" for w in chk2["warnings"])
+
+        # p2 review-packet embeds Verified Mechanical Gate scoping + Carry-Forward Invariants + duration warning
+        code_pkt2, pkt2 = sg(repo, ["review-packet", "p2"])
+        assert code_pkt2 == 0
+        assert pkt2["carry_forward_invariants"] == 2
+        pkt2_text = (repo / pkt2["packet_file"]).read_text()
+        assert "Do NOT re-run full-package test suites already green above" in pkt2_text
+        assert "-race -run '<ChangedOrSiblingTests>'" in pkt2_text
+        assert "## Carry-Forward Invariants (from Prior Phases' Resolved Critical/High Findings)" in pkt2_text
+        assert "Detached rollback missing state.Save()" in pkt2_text
+        assert "Gate duration regressed" in pkt2_text
+
+        # Check --pretty on rejection prints human-readable block on stdout
+        rev2 = repo / pkt2["expected_review_json"]
+        rev2.write_text(json.dumps({
+            "phase_id": "p2",
+            "reviewed_sha": pkt2["reviewed_sha"],
+            "traceability": [{"req_id": "REQ-2", "status": "PASS", "evidence": "oidc.go:2"}],
+            "findings": [{
+                "id": "F1",
+                "severity": "high",
+                "file": "oidc.go:2",
+                "issue": "Hybrid redirect missing fragment",
+                "recommendation": "Support code id_token fragment",
+            }],
+            "summary": "1 high.",
+        }))
+        r_pretty = subprocess.run(
+            ["python3", str(SG_PY), "accept-review", "p2", str(rev2), "--pretty"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+        )
+        assert r_pretty.returncode == 1
+        assert "=== SpecGate Review Rejected: phase 'p2'" in r_pretty.stdout
+        assert "[HIGH] F1 oidc.go:2 — Hybrid redirect missing fragment" in r_pretty.stdout
+
+        # Fix p2 and pass with 1 Medium -> close final phase -> deferred_followup_ledger & sg.py deferred include p1+p2 items!
+        (repo / "oidc.go").write_text("package cmd\nfunc oidc() { /* fixed */ }\n")
+        _git(repo, "add", "oidc.go")
+        _git(repo, "commit", "-q", "-m", "p2 fix")
+        assert sg(repo, ["check-phase", "p2"])[0] == 0
+        _, pkt2_r2 = sg(repo, ["review-packet", "p2"])
+        rev2.write_text(json.dumps({
+            "phase_id": "p2",
+            "reviewed_sha": pkt2_r2["reviewed_sha"],
+            "score": 4.8,
+            "traceability": [{"req_id": "REQ-2", "status": "PASS", "evidence": "oidc.go:2"}],
+            "findings": [{
+                "id": "M2",
+                "severity": "medium",
+                "file": "oidc.go:2",
+                "issue": "Default --bind overrides non-loopback --advertise-host",
+                "recommendation": "Derive default bind from advertise-host",
+            }],
+            "summary": "1 medium polish item.",
+        }))
+        assert sg(repo, ["accept-review", "p2", str(rev2)])[0] == 0
+        code_cl2, cl2 = sg(repo, ["close-phase", "p2"])
+        assert code_cl2 == 0
+        assert cl2["all_phases_closed"] is True
+        assert len(cl2["deferred_followup_ledger"]) == 3  # M1, L1 from p1 + M2 from p2
+
+        code_def, def_out = sg(repo, ["deferred"])
+        assert code_def == 0
+        assert def_out["count"] == 3
+        assert def_out["severity_counts"] == {"medium": 2, "low": 1}
+
+        r_def_md = subprocess.run(
+            ["python3", str(SG_PY), "deferred", "--markdown"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+        )
+        assert r_def_md.returncode == 0
+        assert "Ambient ROX_API_TOKEN shadows ROX_API_TOKEN_FILE" in r_def_md.stdout
+        assert "Use slices.Contains instead of manual loop" in r_def_md.stdout
+        assert "Default --bind overrides non-loopback --advertise-host" in r_def_md.stdout

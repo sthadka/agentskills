@@ -1264,6 +1264,7 @@ def cmd_init(args: argparse.Namespace) -> None:
             "review_pass": False,
             "fix_cycles": 0,
             "last_score": None,
+            "gate_duration_sec": None,
             "last_warnings": [],
         }
         for ph in manifest["phases"]
@@ -1313,6 +1314,118 @@ def cmd_init(args: argparse.Namespace) -> None:
     })
 
 
+def _collect_carry_forward_invariants(
+    state: dict[str, Any],
+    manifest: dict[str, Any],
+    upto_idx: int,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    collected: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    prior_phases = manifest.get("phases", [])[:upto_idx]
+    for ph in reversed(prior_phases):
+        pid = ph["id"]
+        ps = state["phases"].get(pid, {})
+        if ps.get("status") != "closed":
+            continue
+        for item in reversed(ps.get("resolved_crit_high_findings") or []):
+            file_s = str(item.get("file", ""))
+            issue_s = str(item.get("issue", ""))
+            key = (file_s, issue_s[:100])
+            if key in seen:
+                continue
+            seen.add(key)
+            sev = str(item.get("severity", "high")).lower()
+            fid = str(item.get("id", "?"))
+            rec = str(item.get("recommendation", ""))
+            summary = f"[{sev.upper()} in {pid} {fid} @ {file_s}] {issue_s}"
+            if rec:
+                summary += f" -> Guardrail: {rec}"
+            collected.append({
+                "phase": pid,
+                "id": fid,
+                "severity": sev,
+                "category": str(item.get("category", "")),
+                "file": file_s,
+                "issue": issue_s,
+                "recommendation": rec,
+                "summary": summary,
+            })
+            if len(collected) >= limit:
+                break
+        if len(collected) >= limit:
+            break
+    collected.reverse()
+    return collected
+
+
+def _get_phase_followups(pid: str, ps: dict[str, Any]) -> list[dict[str, Any]]:
+    if "accepted_followup_findings" in ps:
+        raw = ps.get("accepted_followup_findings") or []
+    else:
+        raw = [
+            f for f in (ps.get("last_review_findings") or [])
+            if str(f.get("severity", "medium")).lower() in ("medium", "low")
+        ]
+    out: list[dict[str, Any]] = []
+    for f in raw:
+        entry = dict(f)
+        entry.setdefault("phase", pid)
+        out.append(entry)
+    return out
+
+
+def _collect_plan_followups(
+    state: dict[str, Any],
+    include_active_accepted: bool = False,
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for pid, ps in state.get("phases", {}).items():
+        st = ps.get("status")
+        if st == "closed" or (include_active_accepted and st == "active" and ps.get("review_pass")):
+            items.extend(_get_phase_followups(pid, ps))
+    return items
+
+
+def _format_followup_markdown_lines(items: list[dict[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    for pf in items:
+        rec = str(pf.get("recommendation", "")).strip()
+        rec_sfx = f" *(Fix: {rec})*" if rec else ""
+        lines.append(
+            f"- `{pf.get('phase', '?')}` `{pf.get('id', '?')}` [{pf.get('severity', 'medium')}] "
+            f"`{pf.get('file', '')}` — {pf.get('issue', '')}{rec_sfx}"
+        )
+    return lines
+
+
+def _format_reject_triage_block(
+    phase_id: str,
+    fix_cycle: int,
+    max_fix_cycles: int,
+    reasons: list[str],
+    blocking_findings: list[dict[str, Any]],
+    untraced: list[str],
+    non_pass_reqs: list[dict[str, Any]],
+) -> str:
+    lines = [
+        f"=== SpecGate Review Rejected: phase '{phase_id}' (fix cycle {fix_cycle}/{max_fix_cycles}) ===",
+        f"Reasons: {'; '.join(reasons)}",
+    ]
+    for rid in untraced:
+        lines.append(f"  [UNTRACED] {rid} — missing from review traceability")
+    for np in non_pass_reqs:
+        lines.append(f"  [REQ {np.get('status', '?')}] {np.get('req_id', '?')} — {np.get('evidence', '')}")
+    for bf in blocking_findings:
+        sev_u = str(bf.get("severity", "?")).upper()
+        sib = bf.get("sibling_hits", 0)
+        sib_sfx = f" (sibling_hits={sib})" if sib else ""
+        lines.append(f"  [{sev_u}] {bf.get('id', '?')} {bf.get('file', '')} — {bf.get('issue', '')}{sib_sfx}")
+        if bf.get("recommendation"):
+            lines.append(f"    Fix: {bf['recommendation']}")
+    return "\n".join(lines)
+
+
 def cmd_start_phase(args: argparse.Namespace) -> None:
     root = _repo_root()
     state, state_path = _load_state(root, _resolve_plan_name(args))
@@ -1359,6 +1472,13 @@ def cmd_start_phase(args: argparse.Namespace) -> None:
             item["negative_boundaries"] = req["negative_boundaries"]
         checklist.append(item)
 
+    carry_forward = _collect_carry_forward_invariants(state, manifest, idx, limit=5)
+    if carry_forward:
+        cf_lines = [f"=== Carry-Forward Invariants for Phase '{args.phase_id}' ==="]
+        for cf in carry_forward:
+            cf_lines.append(f"  - {cf['summary']}")
+        print("\n".join(cf_lines), file=sys.stderr)
+
     _out({
         "ok": True,
         "phase": args.phase_id,
@@ -1366,6 +1486,7 @@ def cmd_start_phase(args: argparse.Namespace) -> None:
         "max_files": phase.get("max_files", 15),
         "requirements": [r["id"] for r in phase["requirements"]],
         "checklist": checklist,
+        "carry_forward_invariants": carry_forward,
         "start_sha": pstate["start_sha"],
         "baseline_dirty_files": sorted((pstate.get("baseline_dirty") or {}).keys()),
     })
@@ -1375,7 +1496,7 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
     root = _repo_root()
     state, state_path = _load_state(root, _resolve_plan_name(args))
     manifest = _load_manifest(root / state["manifest"])
-    _, phase = _get_phase(manifest, args.phase_id)
+    idx, phase = _get_phase(manifest, args.phase_id)
     pstate = state["phases"][args.phase_id]
 
     if pstate["status"] == "pending":
@@ -1462,6 +1583,32 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
         "duration_sec": strict_dur,
         "passed": r_strict.returncode == 0,
     }
+    if idx > 0 and r_strict.returncode == 0:
+        prev_id = manifest["phases"][idx - 1]["id"]
+        prev_ps = state["phases"].get(prev_id, {})
+        prev_dur = prev_ps.get("gate_duration_sec")
+        if prev_dur is None and isinstance(prev_ps.get("last_gate_summary"), dict):
+            prev_dur = prev_ps["last_gate_summary"].get("duration_sec")
+        if isinstance(prev_dur, (int, float)):
+            delta_sec = round(strict_dur - float(prev_dur), 1)
+            ratio = round(strict_dur / float(prev_dur), 2) if prev_dur > 0 else None
+            slowed_2x = prev_dur > 0 and strict_dur > float(prev_dur) * 2.0 and delta_sec >= 1.0
+            slowed_15s = delta_sec > 15.0
+            if slowed_2x or slowed_15s:
+                ratio_str = f", {ratio}x" if ratio is not None else ""
+                warnings.append({
+                    "check": "gate_duration_regression",
+                    "phase": args.phase_id,
+                    "duration_sec": strict_dur,
+                    "prev_phase": prev_id,
+                    "prev_duration_sec": float(prev_dur),
+                    "delta_sec": delta_sec,
+                    "ratio": ratio,
+                    "message": (
+                        f"Gate duration regressed from {prev_dur}s (`{prev_id}`) to {strict_dur}s (`{args.phase_id}`) "
+                        f"(+{delta_sec}s{ratio_str}). Check for leaked child processes, unclosed connections/timers, or test stalls."
+                    ),
+                })
     if r_strict.returncode != 0:
         excerpt, log_rel = _format_failure_output(
             r_strict.stdout, r_strict.stderr, gate_log_path, root, f"strict_gate: {strict_cmd}", max_lines=30
@@ -1716,13 +1863,14 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
     pstate["checked_clean"] = passed and len(post_dirty_info["blocking"]) == 0
     pstate["last_checked_at"] = _now()
     pstate["last_warnings"] = warnings
+    if r_strict.returncode == 0:
+        pstate["gate_duration_sec"] = strict_dur
     if passed:
         pstate["last_gate_summary"] = {
             "cmd": strict_cmd,
             "duration_sec": strict_dur,
             "sha": head,
         }
-    if pstate.get("reviewed_sha") and pstate["reviewed_sha"] != head:
         pstate["review_pass"] = False
     _save_state(state, state_path)
 
@@ -1734,6 +1882,7 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
             "failures": failures,
             "warnings": warnings,
             "head_sha": head,
+            "gate_duration_sec": strict_dur,
             "changed_non_test_files": len(changed_prod_files),
             "changed_asset_files": len(changed_asset_files),
             "changed_test_files": len(changed_test_files),
@@ -1749,7 +1898,7 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
     root = _repo_root()
     state, state_path = _load_state(root, _resolve_plan_name(args))
     manifest = _load_manifest(root / state["manifest"])
-    _, phase = _get_phase(manifest, args.phase_id)
+    idx, phase = _get_phase(manifest, args.phase_id)
     pstate = state["phases"][args.phase_id]
 
     head = _head_sha(root)
@@ -2014,8 +2163,27 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
     if isinstance(gate_sum, dict) and gate_sum.get("sha") == head and gate_sum.get("cmd"):
         gate_block = (
             "\n## Verified Mechanical Gate (at HEAD)\n"
-            f"- Already passed (`exit 0`, {gate_sum.get('duration_sec', 0)}s) at `{head[:10]}`: `{gate_sum['cmd']}`\n"
-            "- Do NOT blindly re-run the full slow test suite above; focus on code/seam/test inspection and run targeted tests or `-race` only if you suspect a concurrency race, flake, or coverage gap.\n"
+            f"- Verified SHA: `{head}` (`exit 0`, {gate_sum.get('duration_sec', 0)}s)\n"
+            f"- Verified command: `{gate_sum['cmd']}`\n"
+            "- **Do NOT re-run full-package test suites already green above.** Reserve full-package runs for `check-phase`.\n"
+            "- If you run dynamic/race checks, scope them strictly to `<changed tests>` + direct sibling tests "
+            "(e.g. `go test -race -run '<ChangedOrSiblingTests>' ./pkg`, `pytest <changed_test.py> -k '<filter>'`, `vitest run <changed.test.ts>`).\n"
+        )
+    carry_forward = _collect_carry_forward_invariants(state, manifest, idx, limit=5)
+    carry_block = ""
+    if carry_forward:
+        clines = [
+            "Audit this phase's diff and counterpart seams to ensure these bug classes resolved in earlier phases do NOT recur:"
+        ]
+        for cf in carry_forward:
+            rec_sfx = f" — *Guardrail:* {cf['recommendation']}" if cf.get("recommendation") else ""
+            clines.append(
+                f"- **`[{cf['severity'].upper()}]` `{cf['phase']}` `{cf['id']}` (`{cf['file']}`)**: {cf['issue']}{rec_sfx}"
+            )
+        carry_block = (
+            "\n## Carry-Forward Invariants (from Prior Phases' Resolved Critical/High Findings)\n"
+            + "\n".join(clines)
+            + "\n"
         )
 
     prompt = f"""# Targeted Fresh-Context Adversarial Review — Phase `{args.phase_id}`
@@ -2046,7 +2214,7 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
    - Write each `recommendation` as short active-voice imperatives naming exact symbols and any counterpart file that must stay aligned; add a `Do not ...` guardrail if a naive fix risks a regression.
    - Include `sibling_pattern` and `scope_paths` on every non-unique finding so `sg.py accept-review` sweeps all sibling sites in the module. Target the specific anti-pattern, symbol, or component callsite (e.g. `<IssueListView\\b` or `nextLinkHeaderURL\\(`) — NEVER generic language/framework keywords (`useCallback\\(`, `useEffect\\(`, `if `, `return `).
 7. **Objective pass gate (no float score gating):** Phase passes ONLY if `critical == 0`, `high == 0`, `medium <= {thresholds['max_medium']}`, `untraced == 0`, and `100%` of phase requirements are `PASS` in `traceability`. Optional `score` is telemetry only.
-{delta_block}{gate_block}{warn_block}{harness_block}{shared_wt_block}
+{delta_block}{gate_block}{carry_block}{warn_block}{harness_block}{shared_wt_block}
 ## Phase Requirements to Trace (EVERY ID must appear in `traceability`)
 {chr(10).join(req_lines)}
 
@@ -2090,6 +2258,7 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
     pkt_out: dict[str, Any] = {
         "ok": True,
         "phase": args.phase_id,
+        "carry_forward_invariants": len(carry_forward),
         "reviewed_sha": head,
         "start_sha": start_sha,
         "changed_files": len(changed),
@@ -2243,6 +2412,25 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
         pstate["last_score"] = score
     pstate["last_reviewed_at"] = _now()
     pstate["last_processed_review_sha"] = head
+    cand_list: list[dict[str, Any]] = list(pstate.get("resolved_crit_high_candidates") or [])
+    seen_cand = {(str(c.get("file", "")), str(c.get("issue", ""))[:100]) for c in cand_list}
+    for fnd in findings:
+        sev_l = str(fnd.get("severity", "")).lower()
+        if sev_l in ("critical", "high"):
+            ckey = (str(fnd.get("file", "")), str(fnd.get("issue", ""))[:100])
+            if ckey not in seen_cand:
+                seen_cand.add(ckey)
+                cand_list.append({
+                    "phase": args.phase_id,
+                    "id": fnd.get("id", "?"),
+                    "severity": sev_l,
+                    "category": str(fnd.get("category", "")).lower(),
+                    "file": fnd.get("file", ""),
+                    "issue": str(fnd.get("issue", ""))[:180],
+                    "recommendation": str(fnd.get("recommendation", ""))[:180],
+                })
+    pstate["resolved_crit_high_candidates"] = cand_list
+
     pstate["last_review_findings"] = [
         {
             "id": fnd.get("id", "?"),
@@ -2262,9 +2450,24 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
     if accepted:
         pstate["review_pass"] = True
         pstate["reviewed_sha"] = head
+        pstate["resolved_crit_high_findings"] = list(cand_list)
+        pstate["accepted_followup_findings"] = [
+            {
+                "phase": args.phase_id,
+                "id": fnd.get("id", "?"),
+                "severity": str(fnd.get("severity", "?")).lower(),
+                "category": str(fnd.get("category", "")).lower(),
+                "file": fnd.get("file", ""),
+                "issue": str(fnd.get("issue", ""))[:200],
+                "recommendation": str(fnd.get("recommendation", ""))[:200],
+            }
+            for fnd in findings
+            if str(fnd.get("severity", "")).lower() in ("medium", "low")
+        ]
     else:
         pstate["review_pass"] = False
         pstate["reviewed_sha"] = ""
+        pstate["accepted_followup_findings"] = []
         pstate["fix_cycles"] = int(pstate.get("fix_cycles", 0)) + 1
         repeat_files = _record_finding_file_history(pstate, findings)
         sibling_sweep = _run_sibling_sweep(root, findings, test_globs)
@@ -2279,6 +2482,7 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
         "phase": args.phase_id,
         "reasons": reasons,
     }
+    triage_block = ""
     if not accepted:
         sweep_hits_by_id = {s.get("finding_id"): s.get("match_count", 0) for s in sibling_sweep}
         blocking_findings = [
@@ -2293,6 +2497,21 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
             for fnd in findings
             if str(fnd.get("severity", "")).lower() in ("critical", "high", "medium")
         ]
+        triage_summary = [
+            f"[{bf['severity'].upper()}] {bf['id']} {bf['file']} — {bf['issue']}"
+            + (f" | Fix: {bf['recommendation']}" if bf.get("recommendation") else "")
+            + (f" (sibling_hits={bf['sibling_hits']})" if bf.get("sibling_hits") else "")
+            for bf in blocking_findings
+        ]
+        triage_block = _format_reject_triage_block(
+            args.phase_id,
+            pstate["fix_cycles"],
+            max_fix_cycles,
+            reasons,
+            blocking_findings,
+            untraced,
+            non_pass_reqs,
+        )
         preview_sweep = []
         for item in sibling_sweep:
             matches = item.get("matches", [])
@@ -2302,6 +2521,7 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
                 entry["matches_truncated"] = True
             preview_sweep.append(entry)
         escalate = pstate["fix_cycles"] > max_fix_cycles
+        payload["triage_summary"] = triage_summary
         payload["blocking_findings"] = blocking_findings
         payload["escalate_to_user"] = escalate
         if repeat_files:
@@ -2320,6 +2540,8 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
             )
         payload["sibling_sweep_file"] = sweep_rel
         payload["sibling_sweep"] = preview_sweep
+    elif pstate.get("accepted_followup_findings"):
+        payload["accepted_followups"] = pstate["accepted_followup_findings"]
     payload.update({
         "reviewed_sha": head,
         "score": score,
@@ -2329,6 +2551,11 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
         "fix_cycles": pstate["fix_cycles"],
         "max_fix_cycles": max_fix_cycles,
     })
+    if triage_block:
+        if getattr(args, "pretty", False):
+            print(triage_block)
+        else:
+            print(triage_block, file=sys.stderr)
     _out(payload, exit_code=0 if accepted else 1)
 
 
@@ -2478,16 +2705,35 @@ def cmd_close_phase(args: argparse.Namespace) -> None:
     _save_state(state, state_path)
 
     next_phase = manifest["phases"][idx + 1]["id"] if idx + 1 < len(manifest["phases"]) else None
-    _out({
+    all_closed = next_phase is None
+    phase_followups = _get_phase_followups(args.phase_id, pstate)
+    plan_followups = _collect_plan_followups(state) if all_closed else []
+
+    ledger_items = plan_followups if all_closed else phase_followups
+    if ledger_items:
+        hdr = (
+            f"=== Accepted Medium/Low Follow-Up Ledger (`{state['plan_name']}` — all phases closed) ==="
+            if all_closed
+            else f"=== Accepted Medium/Low Follow-Ups (`{args.phase_id}`) ==="
+        )
+        print("\n".join([hdr, *_format_followup_markdown_lines(ledger_items)]), file=sys.stderr)
+
+    close_out: dict[str, Any] = {
         "ok": True,
         "phase": args.phase_id,
         "end_sha": head,
         "score": pstate.get("last_score"),
+        "gate_duration_sec": pstate.get("gate_duration_sec"),
+        "accepted_followups": phase_followups,
+    }
+    if all_closed:
+        close_out["deferred_followup_ledger"] = plan_followups
+    close_out.update({
         "ignored_dirty_files": dirty_info["ignored"],
         "next_phase": next_phase,
-        "all_phases_closed": next_phase is None,
+        "all_phases_closed": all_closed,
     })
-
+    _out(close_out)
 
 def cmd_status(args: argparse.Namespace) -> None:
     root = _repo_root()
@@ -2520,10 +2766,12 @@ def cmd_status(args: argparse.Namespace) -> None:
             "end_sha": ps.get("end_sha", ""),
             "mechanical_pass": ps["mechanical_pass"] and not stale_mech,
             "review_pass": ps["review_pass"] and not stale_rev,
+            "gate_duration_sec": ps.get("gate_duration_sec"),
             "score": ps.get("last_score"),
             "fix_cycles": ps.get("fix_cycles", 0),
             "requirements": req_counts.get(pid, 0),
             "warnings": len(ps.get("last_warnings") or []),
+            "deferred_followups": len(_get_phase_followups(pid, ps)) if ps["status"] == "closed" else 0,
         })
         if next_action.startswith("All phases closed"):
             if ps["status"] == "pending":
@@ -2540,33 +2788,27 @@ def cmd_status(args: argparse.Namespace) -> None:
         lines = [
             f"### SpecGate Summary — `{state['plan_name']}`",
             "",
-            "| Phase | Status | Commits | Score | Fix Cycles | Reqs |",
-            "|---|---|---|---|---|---|",
+            "| Phase | Status | Commits | Gate | Score | Fix Cycles | Reqs |",
+            "|---|---|---|---|---|---|---|",
         ]
         for row in summary:
             s_sha = row["start_sha"][:7] if row["start_sha"] else "-"
             e_sha = row["end_sha"][:7] if row["end_sha"] else ("HEAD" if row["status"] == "active" else "-")
             commits = f"`{s_sha}..{e_sha}`" if row["start_sha"] else "-"
+            gd = f"{row['gate_duration_sec']:.1f}s" if isinstance(row["gate_duration_sec"], (int, float)) else "-"
             sc = f"{row['score']:.1f}" if isinstance(row["score"], (int, float)) else "-"
             lines.append(
-                f"| `{row['id']}` | {row['status']} | {commits} | {sc} | {row['fix_cycles']} | {row['requirements']} |"
+                f"| `{row['id']}` | {row['status']} | {commits} | {gd} | {sc} | {row['fix_cycles']} | {row['requirements']} |"
             )
-        deferred_lines: list[str] = []
-        for pid, ps in state["phases"].items():
-            if ps.get("status") == "closed":
-                for pf in ps.get("last_review_findings") or []:
-                    deferred_lines.append(
-                        f"- `{pid}` `{pf.get('id', '?')}` [{pf.get('severity', 'medium')}] `{pf.get('file', '')}` — {pf.get('issue', '')}"
-                    )
-        if deferred_lines:
+        followups = _collect_plan_followups(state)
+        if followups:
             lines.append("")
-            lines.append("#### Deferred Findings (Accepted Medium)")
-            lines.extend(deferred_lines)
+            lines.append("#### Deferred Findings (Accepted Medium) & Low Follow-Up Ledger")
+            lines.extend(_format_followup_markdown_lines(followups))
         lines.append("")
         lines.append(f"**Next:** {next_action}")
         print("\n".join(lines))
         return
-
     _out({
         "ok": True,
         "plan_name": state["plan_name"],
@@ -2578,6 +2820,32 @@ def cmd_status(args: argparse.Namespace) -> None:
         "next_action": next_action,
     })
 
+
+
+def cmd_deferred(args: argparse.Namespace) -> None:
+    root = _repo_root()
+    state, _ = _load_state(root, _resolve_plan_name(args))
+    items = _collect_plan_followups(state, include_active_accepted=True)
+    sev_counts = {"medium": 0, "low": 0}
+    for it in items:
+        sv = str(it.get("severity", "")).lower()
+        if sv in sev_counts:
+            sev_counts[sv] += 1
+    if getattr(args, "markdown", False):
+        lines = [f"### Accepted Medium/Low Follow-Up Ledger — `{state['plan_name']}`", ""]
+        if items:
+            lines.extend(_format_followup_markdown_lines(items))
+        else:
+            lines.append("_No accepted medium or low follow-up findings._")
+        print("\n".join(lines))
+        return
+    _out({
+        "ok": True,
+        "plan_name": state["plan_name"],
+        "count": len(items),
+        "severity_counts": sev_counts,
+        "items": items,
+    })
 
 # ── CLI Wiring ──────────────────────────────────────────────────
 
@@ -2683,7 +2951,7 @@ def main() -> None:
     s = sub.add_parser("accept-review", parents=[plan_parent], help="Validate reviewer JSON against objective counts (runs sibling-sweep automatically on failure; takes 2 args: <phase_id> <review_json>)")
     s.add_argument("phase_id")
     s.add_argument("review_json")
-
+    s.add_argument("--pretty", action="store_true", help="Print concise human-readable findings summary on stdout ahead of JSON on rejection")
     s = sub.add_parser("sibling-sweep", help="Sweep module/subsystem for sibling occurrences of every finding pattern")
     s.add_argument("review_json")
     s.add_argument("--root", default="")
@@ -2712,6 +2980,9 @@ def main() -> None:
     s = sub.add_parser("status", parents=[plan_parent], help="Show plan progress, SHA staleness, and next required action")
     s.add_argument("--markdown", action="store_true", help="Emit a PR-ready Markdown summary table instead of JSON")
 
+
+    s = sub.add_parser("deferred", parents=[plan_parent], help="List accepted Medium/Low follow-up findings across phases")
+    s.add_argument("--markdown", action="store_true", help="Emit Markdown follow-up ledger instead of JSON")
     args = p.parse_args()
     target_cwd = (getattr(args, "sub_cwd", "") or getattr(args, "top_cwd", "") or "").strip()
     if target_cwd:
@@ -2732,6 +3003,7 @@ def main() -> None:
         "close-phase": cmd_close_phase,
         "ignore-dirty": cmd_ignore_dirty,
         "status": cmd_status,
+        "deferred": cmd_deferred,
     }
     dispatch[args.cmd](args)
 

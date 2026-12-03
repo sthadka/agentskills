@@ -35,7 +35,7 @@ In **Full codebase** mode, read at least 10–15 representative files before pro
 - **Config & Deployment** — Config files, `Dockerfile`, `docker-compose*`, Helm/K8s, Terraform, CI workflows (`.github/workflows`, `.gitlab-ci.yml`, etc.), and linter/typechecker configs.
 - **Architecture** — Style (service, monolith, microservices, event-driven/queues, CLI, library, frontend), patterns, external integrations, dependency direction.
 - **Project Conventions** — Check `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`, `.editorconfig`, and style guides.
-- **Optional Verification Commands** — If a fast non-mutating test/lint/typecheck command is obvious from CI/manifest (and environment permits), you may run it once to ground dynamic checks (`T7`, `GO7`, `TS8`, `PY1`, `RS7`); record exact commands and outcomes, or explicitly mark `Static review only`.
+- **Optional Verification Commands** — If a fast non-mutating test/lint/typecheck command is obvious from CI/manifest (and environment permits), you may run it once to ground dynamic checks (`T7`, `GO7`, `TS8`, `PY1`, `RS7`). **In Targeted Diff Mode when a phase gate (`check-phase`) already verified the full suite at `HEAD`, do NOT re-run full-package test suites** — scope any dynamic/race check strictly to changed + direct sibling tests (`go test -race -run '<ChangedOrSibling>'`, `pytest <file> -k '...'`, `vitest run <file>`). Record exact commands and outcomes, or explicitly mark `Static review only`.
 
 ## Step 2: Checklist Selection
 
