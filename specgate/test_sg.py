@@ -1412,3 +1412,64 @@ class TestFeedbackImprovements:
         chk_keys = list(chk.keys())
         assert chk_keys.index("failures") < chk_keys.index("ignored_dirty_files")
         assert chk_keys.index("failures") < chk_keys.index("checks")
+
+    def test_gate_sha_placeholders_stale_manifest_gate_summary_and_deferred_mediums(self, repo: Path):
+        """{base_sha}/{start_sha} expand in Gate:, stale plan warns, gate summary enters review-packet, and deferred mediums show in status --markdown."""
+        plan = repo / "plan.md"
+        plan.write_text(
+            "# Placeholder Plan\n\n"
+            "## Phase p1: Core\n"
+            "- Mode: direct\n"
+            "- Gate: `python3 -c \"assert len('{base_sha}') == 40 and len('{start_sha}') == 40\"`\n\n"
+            "### REQ-1: Verify placeholders and summary\n"
+        )
+        assert sg(repo, ["compile-manifest", "plan.md", "--no-vale"])[0] == 0
+        assert sg(repo, ["init", "ph", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+
+        (repo / "a.ts").write_text("export const x = 1;\n")
+        _git(repo, "add", "a.ts")
+        _git(repo, "commit", "-q", "-m", "c1")
+
+        # Edit plan.md without recompiling -> stale_manifest warning emitted, placeholders still expand cleanly
+        plan.write_text(plan.read_text() + "\n<!-- prose note -->\n")
+        _git(repo, "add", "plan.md")
+        _git(repo, "commit", "-q", "-m", "edit plan without recompile")
+        code_chk, chk = sg(repo, ["check-phase", "p1"])
+        assert code_chk == 0
+        assert any(w.get("check") == "stale_manifest" for w in chk["warnings"])
+
+        # review-packet embeds Verified Mechanical Gate (at HEAD)
+        code_pkt, pkt = sg(repo, ["review-packet", "p1"])
+        assert code_pkt == 0
+        pkt_text = (repo / pkt["packet_file"]).read_text()
+        assert "## Verified Mechanical Gate (at HEAD)" in pkt_text
+
+        # Accept with 1 non-blocking medium finding -> close -> status --markdown lists it under Deferred Findings
+        rev = repo / pkt["expected_review_json"]
+        rev.write_text(json.dumps({
+            "phase_id": "p1",
+            "reviewed_sha": pkt["reviewed_sha"],
+            "score": 4.7,
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "a.ts:1"}],
+            "findings": [{
+                "id": "F1",
+                "severity": "medium",
+                "file": "a.ts:1",
+                "issue": "Add explicit timeout",
+                "recommendation": "Set 30s timeout",
+            }],
+            "summary": "1 medium.",
+        }))
+        assert sg(repo, ["accept-review", "p1", str(rev)])[0] == 0
+        assert sg(repo, ["close-phase", "p1"])[0] == 0
+
+        r_md = subprocess.run(
+            ["python3", str(SG_PY), "status", "--markdown"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+        )
+        assert r_md.returncode == 0
+        assert "#### Deferred Findings (Accepted Medium)" in r_md.stdout
+        assert "Add explicit timeout" in r_md.stdout

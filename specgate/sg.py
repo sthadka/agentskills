@@ -22,6 +22,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -116,7 +117,7 @@ def _now() -> str:
 
 
 def _out(obj: dict[str, Any], exit_code: int = 0) -> None:
-    print(json.dumps(obj, separators=(",", ":")))
+    print(json.dumps(obj, indent=2))
     if exit_code != 0:
         sys.exit(exit_code)
 
@@ -1140,10 +1141,13 @@ def cmd_compile_manifest(args: argparse.Namespace) -> None:
     if not src.exists():
         _fail(f"Plan markdown not found: {src}", exit_code=2)
 
+    raw_md = src.read_text()
     try:
-        manifest = compile_markdown_plan(src.read_text(), default_name=src.stem)
+        manifest = compile_markdown_plan(raw_md, default_name=src.stem)
     except json.JSONDecodeError as e:
         _fail(f"Embedded ```specgate block invalid JSON: {e}", exit_code=2)
+    manifest["_source_plan"] = os.path.relpath(src.resolve(), root)
+    manifest["_source_sha256"] = hashlib.sha256(raw_md.encode("utf-8")).hexdigest()
     plan_lint = (
         {"ok": True, "skipped": True, "reason": "--no-vale specified", "counts": {"error": 0, "warning": 0, "suggestion": 0}, "alerts": []}
         if getattr(args, "no_vale", False)
@@ -1419,18 +1423,43 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
     if gate_log_path.exists():
         gate_log_path.unlink()
 
+    src_plan_rel = str(manifest.get("_source_plan", "") or "").strip()
+    src_plan_sha = str(manifest.get("_source_sha256", "") or "").strip()
+    if src_plan_rel and src_plan_sha:
+        src_plan_path = root / src_plan_rel
+        if src_plan_path.is_file():
+            cur_sha = hashlib.sha256(src_plan_path.read_bytes()).hexdigest()
+            if cur_sha != src_plan_sha:
+                warnings.append({
+                    "check": "stale_manifest",
+                    "source_plan": src_plan_rel,
+                    "message": (
+                        f"Source plan `{src_plan_rel}` changed since `{state['manifest']}` was compiled. "
+                        f"Run `sg.py compile-manifest {src_plan_rel} --out {state['manifest']}` if you edited contracts or gates."
+                    ),
+                })
+
+    base_sha = str(state.get("base_sha", "") or "")
+    start_sha = pstate.get("start_sha") or base_sha
+
+    def _expand_gate_cmd(cmd: str) -> str:
+        return cmd.replace("{base_sha}", base_sha).replace("{start_sha}", start_sha)
+
     # 1. Strict toolchain gate command
     cmd_cache: dict[str, subprocess.CompletedProcess[str]] = {}
 
     def _norm_cmd(cmd: str) -> str:
         return " ".join(cmd.split())
 
-    strict_cmd = phase["strict_gate_cmd"]
+    strict_cmd = _expand_gate_cmd(phase["strict_gate_cmd"])
+    t_strict = time.monotonic()
     r_strict = _run(strict_cmd, cwd=root)
+    strict_dur = round(time.monotonic() - t_strict, 1)
     cmd_cache[_norm_cmd(strict_cmd)] = r_strict
     checks["strict_gate"] = {
         "cmd": strict_cmd,
         "exit_code": r_strict.returncode,
+        "duration_sec": strict_dur,
         "passed": r_strict.returncode == 0,
     }
     if r_strict.returncode != 0:
@@ -1446,7 +1475,7 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
         })
 
     # 2. Mechanical oracle command (mandatory for swarm mode, optional otherwise)
-    oracle_cmd = str(phase.get("mechanical_oracle_cmd", "")).strip()
+    oracle_cmd = _expand_gate_cmd(str(phase.get("mechanical_oracle_cmd", "")).strip())
     if oracle_cmd:
         r_oracle = _run(oracle_cmd, cwd=root)
         cmd_cache[_norm_cmd(oracle_cmd)] = r_oracle
@@ -1574,7 +1603,7 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
                 })
 
         # 6. Optional per-requirement executable verify_cmd (deduplicated within phase)
-        vcmd = str(req.get("verify_cmd", "")).strip()
+        vcmd = _expand_gate_cmd(str(req.get("verify_cmd", "")).strip())
         if vcmd:
             norm_vcmd = _norm_cmd(vcmd)
             if norm_vcmd in cmd_cache:
@@ -1641,7 +1670,7 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
     checks["dead_code_markers"] = {"hits": len(marker_hits), "passed": len(marker_hits) == 0}
 
     # 7c. Optional live smoke command
-    live_cmd = str(phase.get("live_smoke_cmd", "")).strip()
+    live_cmd = _expand_gate_cmd(str(phase.get("live_smoke_cmd", "")).strip())
     if live_cmd and not args.skip_live:
         r_live = _run(live_cmd, cwd=root)
         checks["live_smoke"] = {
@@ -1687,6 +1716,12 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
     pstate["checked_clean"] = passed and len(post_dirty_info["blocking"]) == 0
     pstate["last_checked_at"] = _now()
     pstate["last_warnings"] = warnings
+    if passed:
+        pstate["last_gate_summary"] = {
+            "cmd": strict_cmd,
+            "duration_sec": strict_dur,
+            "sha": head,
+        }
     if pstate.get("reviewed_sha") and pstate["reviewed_sha"] != head:
         pstate["review_pass"] = False
     _save_state(state, state_path)
@@ -1974,6 +2009,15 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
                 "- Focus deep inspection on the delta diff + interacting `counterpart_files` rather than re-auditing unchanged files from scratch; on unchanged lines outside the delta, raise new findings ONLY for `critical`/`high` correctness or security defects (do not churn on stylistic/medium opinions). Still trace EVERY phase requirement ID in `traceability`."
             )
             delta_block = "\n## Fix-Cycle Delta Context\n" + "\n".join(dlines) + "\n"
+    gate_block = ""
+    gate_sum = pstate.get("last_gate_summary")
+    if isinstance(gate_sum, dict) and gate_sum.get("sha") == head and gate_sum.get("cmd"):
+        gate_block = (
+            "\n## Verified Mechanical Gate (at HEAD)\n"
+            f"- Already passed (`exit 0`, {gate_sum.get('duration_sec', 0)}s) at `{head[:10]}`: `{gate_sum['cmd']}`\n"
+            "- Do NOT blindly re-run the full slow test suite above; focus on code/seam/test inspection and run targeted tests or `-race` only if you suspect a concurrency race, flake, or coverage gap.\n"
+        )
+
     prompt = f"""# Targeted Fresh-Context Adversarial Review — Phase `{args.phase_id}`
 
 You are an **independent, read-only adversarial code reviewer** with ZERO prior implementation context. Assume the phase implementation has spec gaps, seam bugs, or missing negative tests until proven otherwise by code and tests.
@@ -1998,7 +2042,7 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
    - Write each `recommendation` as short active-voice imperatives naming exact symbols and any counterpart file that must stay aligned; add a `Do not ...` guardrail if a naive fix risks a regression.
    - Include `sibling_pattern` and `scope_paths` on every non-unique finding so `sg.py accept-review` sweeps all sibling sites in the module. Target the specific anti-pattern, symbol, or component callsite (e.g. `<IssueListView\\b` or `nextLinkHeaderURL\\(`) — NEVER generic language/framework keywords (`useCallback\\(`, `useEffect\\(`, `if `, `return `).
 6. **Objective pass gate (no float score gating):** Phase passes ONLY if `critical == 0`, `high == 0`, `medium <= {thresholds['max_medium']}`, `untraced == 0`, and `100%` of phase requirements are `PASS` in `traceability`. Optional `score` is telemetry only.
-{delta_block}{warn_block}{harness_block}{shared_wt_block}
+{delta_block}{gate_block}{warn_block}{harness_block}{shared_wt_block}
 ## Phase Requirements to Trace (EVERY ID must appear in `traceability`)
 {chr(10).join(req_lines)}
 
@@ -2497,6 +2541,17 @@ def cmd_status(args: argparse.Namespace) -> None:
             lines.append(
                 f"| `{row['id']}` | {row['status']} | {commits} | {sc} | {row['fix_cycles']} | {row['requirements']} |"
             )
+        deferred_lines: list[str] = []
+        for pid, ps in state["phases"].items():
+            if ps.get("status") == "closed":
+                for pf in ps.get("last_review_findings") or []:
+                    deferred_lines.append(
+                        f"- `{pid}` `{pf.get('id', '?')}` [{pf.get('severity', 'medium')}] `{pf.get('file', '')}` — {pf.get('issue', '')}"
+                    )
+        if deferred_lines:
+            lines.append("")
+            lines.append("#### Deferred Findings (Accepted Medium)")
+            lines.extend(deferred_lines)
         lines.append("")
         lines.append(f"**Next:** {next_action}")
         print("\n".join(lines))
