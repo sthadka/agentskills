@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -1649,7 +1650,7 @@ class TestFeedbackImprovements:
         assert code_pkt2 == 0
         assert pkt2["carry_forward_invariants"] == 2
         pkt2_text = (repo / pkt2["packet_file"]).read_text()
-        assert "Do NOT re-run full-package test suites already green above" in pkt2_text
+        assert "Do NOT re-run the full gate suite" in pkt2_text
         assert "-race -run '<ChangedOrSiblingTests>'" in pkt2_text
         assert "## Carry-Forward Invariants (from Prior Phases' Resolved Critical/High Findings)" in pkt2_text
         assert "Detached rollback missing state.Save()" in pkt2_text
@@ -1721,3 +1722,213 @@ class TestFeedbackImprovements:
         assert "Ambient ROX_API_TOKEN shadows ROX_API_TOKEN_FILE" in r_def_md.stdout
         assert "Use slices.Contains instead of manual loop" in r_def_md.stdout
         assert "Default --bind overrides non-loopback --advertise-host" in r_def_md.stdout
+
+    def test_review_packet_out_alias_and_stdout_redirect_clobber_guard(self, repo: Path):
+        """review-packet supports --out and guards against `> review-packet-p1.md` overwriting the prompt top with JSON."""
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Test redirect safety"}],
+            }]
+        })
+        assert sg(repo, ["init", "clob", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        (repo / "a.go").write_text("package a\n")
+        _git(repo, "add", "a.go")
+        _git(repo, "commit", "-q", "-m", "add a")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+
+        # 1. --out alias writes custom packet cleanly
+        code_out, pkt_custom = sg(repo, ["review-packet", "p1", "--out", ".specgate/clob/custom-pkt.md"])
+        assert code_out == 0
+        assert pkt_custom["packet_file"] == ".specgate/clob/custom-pkt.md"
+        assert (repo / ".specgate/clob/custom-pkt.md").read_text().startswith("# Targeted Fresh-Context Adversarial Review")
+
+        # Reset last_processed_review_sha was not set yet, so test actual shell `>` redirect onto default packet path!
+        pkt_rel = ".specgate/clob/review-packet-p1.md"
+        r_redir = subprocess.run(
+            f"python3 {shlex.quote(str(SG_PY))} review-packet p1 > {pkt_rel}",
+            shell=True,
+            cwd=repo,
+            capture_output=True,
+            text=True,
+        )
+        assert r_redir.returncode == 0
+        pkt_content = (repo / pkt_rel).read_text()
+        assert pkt_content.startswith("# Targeted Fresh-Context Adversarial Review — Phase `p1`")
+        assert "exit_code: 0" in pkt_content
+        assert "json.dumps" in pkt_content
+        stderr_meta = json.loads(r_redir.stderr)
+        assert stderr_meta["stdout_redirect_guarded"] is True
+
+    def test_unscoped_gate_warning_check_gate_and_cross_package_coverage_drift(self, repo: Path):
+        """compile-manifest warns on Max-Files<=12 + unscoped Gate:, check-gate dry-runs Step 0, and check-phase catches uncovered packages."""
+        plan = repo / "plan.md"
+        plan.write_text(
+            "# Scoped Plan\n\n"
+            "## Phase p1: UI Slice\n"
+            "- Mode: direct\n"
+            "- Max-Files: 10\n"
+            "- Gate: `pnpm --dir ui test`\n\n"
+            "### REQ-1: Render list\n"
+            "- Summary: List view MUST render items.\n"
+        )
+        code_cm, cm_out = sg(repo, ["compile-manifest", "plan.md", "--no-vale"])
+        assert code_cm == 0
+        assert any("unscoped full-suite test runner" in w for w in cm_out["warnings"])
+
+        # Step 0 check-gate before `sg.py init` catches failing baseline gate and passes on healthy gate
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "false",
+                "requirements": [{"id": "REQ-1", "summary": "Check gate fail"}],
+            }]
+        })
+        code_cg_fail, cg_fail = sg(repo, ["check-gate", "p1"])
+        assert code_cg_fail == 1
+        assert cg_fail["results"][0]["passed"] is False
+
+        # Scoped Go gate covering internal/store + internal/integrations, while fix cycle touches internal/sync/passes.go
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "python3 -c 'pass' && go test ./internal/store/... ./internal/integrations/...",
+                "requirements": [{"id": "REQ-1", "summary": "Sync passes"}],
+            }]
+        })
+        # Replace `go test` with a stub script on PATH so check-gate & check-phase run fast and deterministically
+        bin_dir = repo / ".fakebin"
+        bin_dir.mkdir()
+        go_stub = bin_dir / "go"
+        go_stub.write_text("#!/bin/sh\nexit 0\n")
+        go_stub.chmod(0o755)
+        env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', '')}")
+
+        code_cg_ok, cg_ok = sg(repo, ["check-gate", "--all"], env=env)
+        assert code_cg_ok == 0
+        assert cg_ok["results"][0]["passed"] is True
+
+        assert sg(repo, ["init", "cov", "--manifest", ".specgate/contracts.json", "--ignore-dirty", ".fakebin/**"], env=env)[0] == 0
+        assert sg(repo, ["start-phase", "p1"], env=env)[0] == 0
+        (repo / "internal" / "store").mkdir(parents=True)
+        (repo / "internal" / "sync").mkdir(parents=True)
+        (repo / "internal" / "store" / "db.go").write_text("package store\n")
+        (repo / "internal" / "sync" / "passes.go").write_text("package sync\n")
+        _git(repo, "add", "internal/")
+        _git(repo, "commit", "-q", "-m", "touch store and sync")
+
+        # Default: emits uncovered_gate_packages warning naming internal/sync
+        code_chk, chk = sg(repo, ["check-phase", "p1"], env=env)
+        assert code_chk == 0
+        assert any(
+            w.get("check") == "uncovered_gate_packages" and w.get("uncovered_packages") == ["internal/sync"]
+            for w in chk["warnings"]
+        )
+
+        # With --strict-gate-coverage: hard-fails on uncovered package!
+        code_strict, chk_strict = sg(repo, ["check-phase", "p1", "--strict-gate-coverage"], env=env)
+        assert code_strict == 1
+        assert any(f.get("check") == "uncovered_gate_packages" for f in chk_strict["failures"])
+
+    def test_close_phase_verify_polish_workflow_and_guards(self, repo: Path):
+        """close-phase --verify-polish closes cleanly on <=3-file polish commit passing check-phase + sibling_sweep, and blocks >3 files or lingering siblings."""
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Sync count"}],
+            }]
+        })
+        assert sg(repo, ["init", "pol", "--manifest", ".specgate/contracts.json", "--max-medium", "2"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+
+        (repo / "src").mkdir()
+        (repo / "src" / "github.go").write_text("package sync\nvar count = legacyAdded\n")
+        (repo / "src" / "keep.go").write_text("package sync\nvar minor = 1\n")
+        _git(repo, "add", "src/")
+        _git(repo, "commit", "-q", "-m", "initial p1")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        _, pkt = sg(repo, ["review-packet", "p1"])
+        rev = repo / pkt["expected_review_json"]
+        rev.write_text(json.dumps({
+            "phase_id": "p1",
+            "reviewed_sha": pkt["reviewed_sha"],
+            "score": 4.7,
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "src/github.go:2"}],
+            "findings": [
+                {
+                    "id": "M1",
+                    "severity": "medium",
+                    "file": "src/github.go:2",
+                    "issue": "GitHub sync uses legacyAdded instead of newCount",
+                    "recommendation": "Replace legacyAdded with newCount",
+                    "sibling_pattern": r"\blegacyAdded\b",
+                    "scope_paths": ["src/"],
+                },
+                {
+                    "id": "L1",
+                    "severity": "low",
+                    "file": "src/keep.go:2",
+                    "issue": "Optional comment nit",
+                    "recommendation": "Leave for later",
+                },
+            ],
+            "summary": "Pass with 1 medium and 1 low.",
+        }))
+        assert sg(repo, ["accept-review", "p1", str(rev)])[0] == 0
+
+        # 1. Incomplete polish leaving `legacyAdded` in src/github.go -> --verify-polish MUST reject via sibling_sweep!
+        (repo / "src" / "github.go").write_text("package sync\n// comment\nvar count = legacyAdded\n")
+        _git(repo, "add", "src/github.go")
+        _git(repo, "commit", "-q", "-m", "incomplete polish")
+        code_bad_sw, bad_sw = sg(repo, ["close-phase", "p1", "--verify-polish"])
+        assert code_bad_sw == 1
+        assert any("sibling_sweep" in e for e in bad_sw["errors"])
+
+        # 2. Fix M1 properly in src/github.go (1 file <= 3) -> --verify-polish auto-runs check-phase + sibling_sweep and closes!
+        (repo / "src" / "github.go").write_text("package sync\nvar count = newCount\n")
+        _git(repo, "add", "src/github.go")
+        _git(repo, "commit", "-q", "-m", "complete polish M1")
+        code_ok, cl_ok = sg(repo, ["close-phase", "p1", "--verify-polish"])
+        assert code_ok == 0
+        assert cl_ok["verified_polish"] is True
+        assert cl_ok["polish_from_reviewed_sha"] == pkt["reviewed_sha"]
+        assert cl_ok["polish_files"] == ["src/github.go"]
+        assert [f["id"] for f in cl_ok["polished_followups"]] == ["M1"]
+        assert [f["id"] for f in cl_ok["accepted_followups"]] == ["L1"]  # Untouched L1 stays in deferred ledger!
+
+    def test_close_phase_verify_polish_rejects_oversized_delta(self, repo: Path):
+        """--verify-polish rejects >3 modified files between accepted review SHA and HEAD."""
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Cap test"}],
+            }]
+        })
+        assert sg(repo, ["init", "polcap", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        (repo / "f0.ts").write_text("export const x = 0;\n")
+        _git(repo, "add", "f0.ts")
+        _git(repo, "commit", "-q", "-m", "base")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        _, pkt = sg(repo, ["review-packet", "p1"])
+        rev = repo / pkt["expected_review_json"]
+        rev.write_text(json.dumps({
+            "phase_id": "p1",
+            "reviewed_sha": pkt["reviewed_sha"],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "f0.ts:1"}],
+            "findings": [],
+            "summary": "Pass.",
+        }))
+        assert sg(repo, ["accept-review", "p1", str(rev)])[0] == 0
+
+        for i in range(1, 5):
+            (repo / f"f{i}.ts").write_text(f"export const v{i} = {i};\n")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-q", "-m", "touch 4 files")
+        code_over, over_out = sg(repo, ["close-phase", "p1", "--verify-polish"])
+        assert code_over == 1
+        assert any("exceeding --max-polish-files=3" in e for e in over_out["errors"])

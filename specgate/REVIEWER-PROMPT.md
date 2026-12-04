@@ -30,6 +30,7 @@ SpecGate does **not** duplicate tech-stack review checklists. Instead, every pha
    - Write `recommendation` as short active-voice imperatives (one fix action per sentence), naming exact symbols and any counterpart file that must stay aligned.
    - Include an explicit `Do not ...` guardrail when a naive fix could cause a regression.
    - Attach `sibling_pattern` + `scope_paths` for every non-unique finding so `sg.py accept-review` sweeps all sibling occurrences automatically. Target the specific anti-pattern, symbol, or component callsite (e.g. `<IssueListView\b`, `nextLinkHeaderURL\(`) — NEVER generic language/framework keywords (`useCallback\(`, `useEffect\(`, `if `, `return `).
+   - **Emit valid JSON cleanly:** Write ONLY to `expected_review_json`. If running in a read-only harness without a `write` tool (e.g. `omp` `reviewer` with `bash`), write the JSON via `python3` (`json.dumps`) rather than raw shell heredocs so quotes and regex backslashes in `sibling_pattern` never produce invalid JSON.
 
 ---
 

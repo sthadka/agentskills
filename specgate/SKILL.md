@@ -45,6 +45,9 @@ flowchart TD
 ### Step 0: Scout, Clarify Plan (Optional Vale STELite), & Compile Contracts
 1. Read the spec/plan completely. If the codebase is unfamiliar, run parallel read-only `scout` agents to map files and callers first.
 2. Split the plan into sequential phases scoped to **1–2 cohesive surfaces** (`<= 8–12` non-test files typical; up to `15–18` only for a single full-stack vertical slice — never bundle unrelated subsystems; binary/static assets like fonts, images, `LICENSE`, and lockfiles are excluded from `max_files`). Pin implicit prose invariants directly into each phase's `requirements` before Round 1. Inspect `Makefile`, `package.json`, or `pyproject.toml` for required build tags (e.g. `-tags ...`), env vars, and read-only lockfile flags (e.g. `pnpm --frozen-lockfile`). Order `Gate:` fast-checks-first (`typecheck && lint && unit tests && build`), run full modified packages/suites in `Gate:` (not narrowed single-test filters like `-run`/`-k`/`-t`), and confirm baseline `Gate:` scope has no pre-existing unrelated failures before `start-phase`.
+   - **`Consume:` counting cheat-sheet (`sg.py` counts literal/regex hits across non-test files, *including* the declaration line unless `regex` excludes it):**
+     - **Cross-file wiring (`>=2 files`, default):** `Consume: \`myHelper\` (>=2 files)` requires `myHelper` in ≥2 non-test files (1 producer definition + ≥1 separate caller file; same-file calls alone stay at `1` file and fail).
+     - **Same-file helper or CSS token (`>=1 file`):** Use `Consume: \`myHelper\` (>=1 file, min_occurrences: 2)` (1 definition + ≥1 call = ≥2 hits) or a call-site regex `Consume: \`var\(--row-h\)\` (>=1 file, regex)` (regex skips `--row-h:` declaration, so `1` consumer hit suffices).
 3. Rewrite ambiguous requirements in `plan.md` using **STE-lite + RFC 2119 normative keywords** BEFORE writing code:
    - **RFC 2119 severity scale:**
      - `MUST` / `MUST NOT` = hard contract blocker (violation fails review).
@@ -64,6 +67,11 @@ flowchart TD
    python3 <skill-dir>/sg.py compile-manifest plan.md --out .specgate/contracts.json
    ```
    *(If you already have a standalone JSON manifest, run `sg.py validate-manifest <path>` instead. Recompiling `contracts.json` mid-plan is safe as long as closed phase IDs are not renamed — `sg.py` reloads the manifest dynamically.)*
+6. Dry-run each phase's `Gate:` baseline BEFORE editing so pre-existing legacy suite failures or unscoped whole-repo runners are caught in Step 0 (not after implementation):
+   ```bash
+   python3 <skill-dir>/sg.py check-gate --all
+   # Or single phase: python3 <skill-dir>/sg.py check-gate <phase-id>
+   ```
 ### Step 1: Initialize & Start Phase
 ```bash
 python3 <skill-dir>/sg.py init <plan-name> \
@@ -95,12 +103,15 @@ python3 .specgate/sg.py check-phase <phase-id>
 6. Per-requirement `verify_cmd` (if configured)
 7. Newly added dead-code markers in diff lines (`TODO`/`FIXME`/`@ts-ignore`/`#[allow(dead_code)]`) and optional `live_smoke_cmd`
 
-Exceeding `max_files` or regressing `gate_duration_sec` by `>2×` or `>+15s` vs. the previous phase (e.g. leaked child processes or test stalls) emits a **warning** in `check-phase` that is forwarded into `review-packet` for elevated scrutiny.
+Exceeding `max_files`, regressing `gate_duration_sec` by `>2×` or `>+15s` vs. the previous phase, or modifying a non-test package absent from a scoped `Gate:` (`uncovered_gate_packages`; pass `--strict-gate-coverage` to hard-fail) emits a **warning** in `check-phase` that is forwarded into `review-packet` for elevated scrutiny.
 
 ### Step 4: Targeted Fresh-Context Review (Powered by `reviewer` Skill)
 ```bash
 python3 .specgate/sg.py review-packet <phase-id>
+# Optional custom path: --out <path> (alias --write-file)
 ```
+*(Note: `review-packet` writes `.specgate/<plan>/review-packet-<phase-id>.md` automatically and prints JSON metadata to `stdout` — do **not** redirect `>` onto the `.md` file.)*
+
 Spawn a **fresh, read-only reviewer subagent** with zero implementation history, pointing it at `.specgate/<plan>/review-packet-<phase-id>.md`. The packet instructs the reviewer to:
 - Load **`reviewer/SKILL.md` + `reviewer/CHECKLIST-CATALOG.md`** and select only the stack modules relevant to this phase's diff (Universal `C, S, U, E, T, A, P, D` + touched stack modules).
 - Inspect `git diff <start_sha>..HEAD` + every declared `counterpart_files` + 1–2 sibling files in the same package (targeted to the phase — never a slow whole-repo audit). `review-packet` embeds the verified `check-phase` `HEAD` SHA + command (`Verified Mechanical Gate (at HEAD)` — instructing the reviewer to scope any dynamic `-race`/test checks to `<changed tests>` rather than re-running full package suites) and `Carry-Forward Invariants` from prior phases' resolved Critical/High findings. On fix cycles (`accept-review` followed by new commits), `review-packet` automatically adds a `Fix-Cycle Delta Context` section with `git diff <prev_reviewed_sha>..HEAD` + prior findings so round 2+ focuses on the delta instead of re-auditing unchanged files.
@@ -109,7 +120,7 @@ Spawn a **fresh, read-only reviewer subagent** with zero implementation history,
 
 | Harness | How to spawn fresh read-only reviewer |
 |---|---|
-| **omp** | `task` tool with `agent: "reviewer"`, narrow `solutionSpace` (e.g. `"targeted N-file phase diff audit"` so small diffs stay ~1–2 min), task = `"Read <packet_file>, apply skill://reviewer in targeted phase-diff mode, and write the JSON report to <expected_review_json>."` |
+| **omp** | `task` tool with `agent: "reviewer"`, narrow `solutionSpace` (e.g. `"targeted N-file phase diff audit"` so small diffs stay ~1–2 min), task = `"Read <packet_file>, apply skill://reviewer in targeted phase-diff mode, and write the JSON report to <expected_review_json> via python3 json.dumps (do not re-run the full mechanical gate suite already green at HEAD)."` |
 | **Claude Code** | `Agent` tool (fresh context, read-only on source), task = same instruction |
 
 ### Step 5: Enforce Review Gate & Class-Wide Sibling Sweep
@@ -124,10 +135,12 @@ python3 .specgate/sg.py accept-review <phase-id> .specgate/<plan>/review-<phase-
 ### Step 6: Close Phase & Advance
 ```bash
 python3 .specgate/sg.py close-phase <phase-id>
+# If fixing 1–2 accepted Medium/Low polish items (<=3 files) after a 0-Crit/0-High pass:
+python3 .specgate/sg.py close-phase <phase-id> --verify-polish
 python3 .specgate/sg.py status --markdown
 python3 .specgate/sg.py deferred --markdown
 ```
-`close-phase` enforces `checked_sha == reviewed_sha == HEAD` and no uncommitted changes to phase or unacknowledged files, marks the phase `closed`, unlocks `next_phase`, and surfaces the **Accepted Medium/Low Follow-Up Ledger** (`accepted_followups` per phase, plus `deferred_followup_ledger` across the plan when the final phase closes). Use `sg.py status --markdown` or `sg.py deferred [--markdown]` at handoff to review remaining polish items without grepping JSON files.
+`close-phase` enforces `checked_sha == reviewed_sha == HEAD` and no uncommitted changes to phase or unacknowledged files, marks the phase `closed`, unlocks `next_phase`, and surfaces the **Accepted Medium/Low Follow-Up Ledger** (`accepted_followups` per phase, plus `deferred_followup_ledger` across the plan when the final phase closes). When a phase already passed review (`0` Critical/High) at `prev_sha`, `close-phase <phase-id> --verify-polish` (alias `--amend-close`) verifies a small (`<= 3` files) Medium/Low polish commit via `check-phase` + `sibling_sweep` and updates `end_sha` without a full second LLM review round. Use `sg.py status --markdown` or `sg.py deferred [--markdown]` at handoff to review remaining polish items without grepping JSON files.
 
 ### Shared Worktree Resilience (Unrelated Dirty Files)
 When operating in a shared worktree containing unrelated uncommitted work from the user or another agent:

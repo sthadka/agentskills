@@ -922,6 +922,316 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
 # ── Manifest Validation ─────────────────────────────────────────
 
 
+SOURCE_CODE_EXTS = {
+    ".go",
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".rs",
+    ".java",
+    ".kt",
+    ".rb",
+    ".php",
+    ".cs",
+    ".c",
+    ".cc",
+    ".cpp",
+    ".swift",
+    ".ex",
+    ".exs",
+    ".scala",
+}
+
+
+def _split_shell_segments(cmd: str) -> list[str]:
+    return [s.strip() for s in re.split(r"\s*(?:&&|\|\||;)\s*", cmd) if s.strip()]
+
+
+def _tokenize_segment(seg: str) -> list[str]:
+    try:
+        toks = shlex.split(seg)
+    except ValueError:
+        toks = seg.split()
+    while toks and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[0]):
+        toks = toks[1:]
+    return toks
+
+
+def _detect_unscoped_full_suite_gate(strict_cmd: str) -> str | None:
+    """Return the first unscoped full-repo/full-app test runner segment in strict_cmd, if any."""
+    for seg in _split_shell_segments(strict_cmd):
+        toks = _tokenize_segment(seg)
+        if not toks:
+            continue
+
+        # 1. go test ./... (without -run narrowing)
+        if len(toks) >= 2 and toks[0] == "go" and toks[1] == "test":
+            has_run = "-run" in toks[2:] or any(t.startswith("-run=") for t in toks[2:])
+            if not has_run and ("./..." in toks[2:] or "..." in toks[2:]):
+                return seg
+
+        # 2. pytest / python -m pytest / uv run pytest without path or -k/-m
+        if "pytest" in toks:
+            p_idx = toks.index("pytest")
+            rest = toks[p_idx + 1:]
+            if "-k" in rest or "-m" in rest or any(t.startswith(("-k=", "-m=")) for t in rest):
+                continue
+            val_flags = {"-c", "-o", "--rootdir", "--confcutdir", "--basetemp", "-n", "--cov", "--maxfail"}
+            pos: list[str] = []
+            skip_next = False
+            for t in rest:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if t in val_flags:
+                    skip_next = True
+                    continue
+                if t.startswith("-"):
+                    continue
+                pos.append(t)
+            if not pos:
+                return seg
+            continue
+
+        # 3. vitest / jest without file/dir args or -t/--changed
+        runner_idx = -1
+        for rname in ("vitest", "jest"):
+            if rname in toks:
+                runner_idx = toks.index(rname)
+                break
+        if runner_idx >= 0:
+            rname = toks[runner_idx]
+            rest = toks[runner_idx + 1:]
+            if rname == "vitest" and rest and rest[0] == "run":
+                rest = rest[1:]
+            if any(t in rest for t in ("-t", "--testNamePattern", "--changed")) or any(
+                t.startswith(("-t=", "--testNamePattern=", "--changed=")) for t in rest
+            ):
+                continue
+            val_flags = {"-c", "--config", "--reporter", "--pool", "--dir", "--root", "--environment"}
+            pos = []
+            skip_next = False
+            for t in rest:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if t in val_flags:
+                    skip_next = True
+                    continue
+                if t.startswith("-"):
+                    continue
+                pos.append(t)
+            if not pos:
+                return seg
+            continue
+
+        # 4. pnpm/npm/yarn/bun [--dir X] [run] test with no trailing path/filter args
+        if toks[0] in ("pnpm", "npm", "yarn", "bun"):
+            rest = toks[1:]
+            if any(t in rest for t in ("--filter", "-F", "-t", "--testPathPattern")) or any(
+                t.startswith(("--filter=", "--testPathPattern=")) for t in rest
+            ):
+                continue
+            pm_val_flags = {"--dir", "-C", "--prefix", "--workspace"}
+            cleaned: list[str] = []
+            skip_next = False
+            for t in rest:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if t in pm_val_flags:
+                    skip_next = True
+                    continue
+                if t.startswith(("--dir=", "--prefix=")):
+                    continue
+                if t in ("--", "--frozen-lockfile", "--silent", "-s"):
+                    continue
+                if t.startswith("-"):
+                    continue
+                cleaned.append(t)
+            if cleaned and cleaned[0] == "run":
+                cleaned = cleaned[1:]
+            if cleaned == ["test"]:
+                return seg
+
+        # 5. cargo test [--workspace | unscoped]
+        if len(toks) >= 2 and toks[0] == "cargo" and toks[1] == "test":
+            rest = toks[2:]
+            if "--workspace" in rest:
+                return seg
+            if "-p" not in rest and "--package" not in rest and not [t for t in rest if not t.startswith("-")]:
+                return seg
+    return None
+
+
+def _detect_uncovered_gate_packages(strict_cmd: str, changed_prod_files: list[str]) -> list[str]:
+    """Compare parent package dirs of changed source files against scoped test targets in strict_cmd."""
+    changed_pkg_dirs = sorted({
+        str(Path(f).parent)
+        for f in changed_prod_files
+        if "/" in f and Path(f).suffix.lower() in SOURCE_CODE_EXTS
+    })
+    if not changed_pkg_dirs:
+        return []
+
+    covered_scopes: list[tuple[str, bool]] = []
+    saw_test_segment = False
+    cur_cwd = ""
+
+    for seg in _split_shell_segments(strict_cmd):
+        toks = _tokenize_segment(seg)
+        if not toks:
+            continue
+        if toks[0] == "cd" and len(toks) >= 2:
+            d = toks[1].strip("/").lstrip("./")
+            cur_cwd = f"{cur_cwd}/{d}".strip("/") if cur_cwd else d
+            continue
+
+        seg_dir = cur_cwd
+        idx = 0
+        if toks[0] in ("pnpm", "npm", "yarn", "bun"):
+            j = 1
+            while j < len(toks):
+                t = toks[j]
+                if t in ("--dir", "-C", "--prefix") and j + 1 < len(toks):
+                    d = toks[j + 1].strip("/").lstrip("./")
+                    seg_dir = f"{cur_cwd}/{d}".strip("/") if cur_cwd else d
+                    j += 2
+                    continue
+                if t.startswith(("--dir=", "--prefix=")):
+                    d = t.split("=", 1)[1].strip("/").lstrip("./")
+                    seg_dir = f"{cur_cwd}/{d}".strip("/") if cur_cwd else d
+                    j += 1
+                    continue
+                j += 1
+
+        runner_kind = ""
+        target_args: list[str] = []
+        if len(toks) >= 2 and toks[0] == "go" and toks[1] == "test":
+            runner_kind = "go"
+            val_flags = {"-run", "-bench", "-count", "-timeout", "-tags", "-cpu", "-p", "-coverprofile", "-o"}
+            skip_next = False
+            for t in toks[2:]:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if t in val_flags:
+                    skip_next = True
+                    continue
+                if t.startswith("-"):
+                    continue
+                target_args.append(t)
+        elif "pytest" in toks or any(t.endswith("/pytest") for t in toks):
+            runner_kind = "pytest"
+            p_idx = next(i for i, t in enumerate(toks) if t == "pytest" or t.endswith("/pytest"))
+            val_flags = {"-k", "-m", "-c", "-o", "--rootdir", "--confcutdir", "--basetemp", "-n", "--cov", "--maxfail"}
+            skip_next = False
+            for t in toks[p_idx + 1:]:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if t in val_flags:
+                    skip_next = True
+                    continue
+                if t.startswith("-"):
+                    continue
+                target_args.append(t)
+        elif any(t in ("vitest", "jest") or t.endswith(("/vitest", "/jest")) for t in toks):
+            runner_kind = "js_runner"
+            r_idx = next(i for i, t in enumerate(toks) if t in ("vitest", "jest") or t.endswith(("/vitest", "/jest")))
+            rest = toks[r_idx + 1:]
+            if rest and rest[0] == "run":
+                rest = rest[1:]
+            val_flags = {"-c", "--config", "-t", "--testNamePattern", "--reporter", "--pool", "--dir", "--root", "--environment"}
+            skip_next = False
+            for t in rest:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if t in val_flags:
+                    skip_next = True
+                    continue
+                if t.startswith("-"):
+                    continue
+                target_args.append(t)
+        elif toks[0] in ("pnpm", "npm", "yarn", "bun"):
+            # Check `pnpm [--dir ui] [run] test [paths...]`
+            pm_val_flags = {"--dir", "-C", "--prefix", "--filter", "-F", "-t", "--testPathPattern"}
+            cleaned = []
+            skip_next = False
+            for t in toks[1:]:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if t in pm_val_flags:
+                    skip_next = True
+                    continue
+                if t in ("--",):
+                    continue
+                if t.startswith("-"):
+                    continue
+                cleaned.append(t)
+            if cleaned and cleaned[0] == "run":
+                cleaned = cleaned[1:]
+            if cleaned and cleaned[0] == "test":
+                runner_kind = "pm_test"
+                target_args = cleaned[1:]
+
+        if not runner_kind:
+            continue
+        saw_test_segment = True
+
+        if not target_args:
+            if not seg_dir:
+                return []  # Repo-wide test command covers everything
+            covered_scopes.append((seg_dir, True))
+            continue
+
+        for raw_t in target_args:
+            clean_t = raw_t.strip("'\"")
+            is_rec = clean_t.endswith(("/...", "/**", "/*")) or clean_t in ("./...", "...")
+            while clean_t.startswith("./"):
+                clean_t = clean_t[2:]
+            for sfx in ("/...", "/**", "/*"):
+                if clean_t.endswith(sfx):
+                    clean_t = clean_t[: -len(sfx)]
+            if clean_t in ("...", ".", ""):
+                if not seg_dir:
+                    return []
+                covered_scopes.append((seg_dir, True))
+                continue
+            clean_t = clean_t.strip("/")
+            full_p = f"{seg_dir}/{clean_t}".strip("/") if (seg_dir and not clean_t.startswith(seg_dir + "/")) else clean_t
+            if Path(full_p).suffix:
+                pdir = str(Path(full_p).parent)
+                if pdir and pdir != ".":
+                    covered_scopes.append((pdir, False))
+                    if Path(pdir).name in ("test", "tests", "__tests__") and str(Path(pdir).parent) != ".":
+                        covered_scopes.append((str(Path(pdir).parent), False))
+            else:
+                rec_dir = is_rec or runner_kind in ("pytest", "js_runner", "pm_test")
+                covered_scopes.append((full_p, rec_dir))
+
+    if not saw_test_segment or not covered_scopes:
+        return []
+
+    uncovered: list[str] = []
+    for pkg_dir in changed_pkg_dirs:
+        is_cov = any(
+            pkg_dir == sc_dir
+            or (sc_rec and pkg_dir.startswith(sc_dir + "/"))
+            or sc_dir.startswith(pkg_dir + "/")
+            for sc_dir, sc_rec in covered_scopes
+        )
+        if not is_cov:
+            uncovered.append(pkg_dir)
+    return uncovered
+
+
 def validate_manifest_data(data: dict[str, Any]) -> tuple[list[str], list[str]]:
     """Validate contract manifest structure; return (errors, warnings)."""
     errors: list[str] = []
@@ -973,11 +1283,19 @@ def validate_manifest_data(data: dict[str, Any]) -> tuple[list[str], list[str]]:
         max_files = ph.get("max_files", 15)
         if not isinstance(max_files, int) or max_files < 1:
             errors.append(f"{prefix}.max_files must be a positive integer.")
-        elif mode == "direct" and max_files > 18:
-            warnings.append(
-                f"{prefix}: max_files={max_files} exceeds recommended direct-phase cap (18); consider splitting."
-            )
-
+        else:
+            if mode == "direct" and max_files > 18:
+                warnings.append(
+                    f"{prefix}: max_files={max_files} exceeds recommended direct-phase cap (18); consider splitting."
+                )
+            if max_files <= 12:
+                unscoped_seg = _detect_unscoped_full_suite_gate(str(ph.get("strict_gate_cmd", "")))
+                if unscoped_seg:
+                    warnings.append(
+                        f"{prefix}: max_files={max_files} is paired with an unscoped full-suite test runner "
+                        f"('{unscoped_seg}'). Scope Gate: to touched + counterpart packages/suites (or verify "
+                        f"baseline health first with `sg.py check-gate {pid}`)."
+                    )
         reqs = ph.get("requirements")
         if not isinstance(reqs, list) or len(reqs) == 0:
             errors.append(f"{prefix}.requirements must be a non-empty array.")
@@ -1196,6 +1514,98 @@ def cmd_validate_manifest(args: argparse.Namespace) -> None:
         "requirements": total_reqs,
         "warnings": warnings,
     })
+
+
+def cmd_check_gate(args: argparse.Namespace) -> None:
+    """Dry-run a phase's Gate: baseline in Step 0 before editing (works before or after `sg.py init`)."""
+    root = _repo_root()
+    state: dict[str, Any] | None = None
+    manifest_path: Path | None = None
+    if getattr(args, "manifest", ""):
+        mp = Path(args.manifest)
+        manifest_path = mp if mp.is_absolute() else (root / mp)
+    else:
+        explicit_plan = (getattr(args, "sub_plan", "") or getattr(args, "top_plan", "") or os.environ.get("SPECGATE_PLAN", "")).strip()
+        active_file = _specgate_root(root) / ACTIVE_PLAN_FILE
+        cand_plan = explicit_plan or (active_file.read_text().strip() if active_file.exists() else "")
+        if cand_plan and (_specgate_root(root) / cand_plan / STATE_FILE).exists():
+            state, _ = _load_state(root, cand_plan)
+            manifest_path = root / state["manifest"]
+        else:
+            default_mp = _specgate_root(root) / "contracts.json"
+            if default_mp.exists():
+                manifest_path = default_mp
+    if manifest_path is None or not manifest_path.exists():
+        _fail(
+            "Manifest not found. Run `sg.py compile-manifest plan.md --out .specgate/contracts.json` first or pass `--manifest <path>`.",
+            exit_code=2,
+        )
+    manifest = _load_manifest(manifest_path)
+    run_all = bool(getattr(args, "run_all", False))
+    phase_id = str(getattr(args, "phase_id", "") or "").strip()
+    if not run_all and not phase_id:
+        _fail("Provide `<phase_id>` or pass `--all` to dry-run all phase gates.", exit_code=2)
+
+    target_phases = manifest.get("phases", []) if run_all else [_get_phase(manifest, phase_id)[1]]
+    head = _head_sha(root)
+    base_sha = str((state or {}).get("base_sha") or head)
+    gate_log_path = _specgate_root(root) / "check-gate.log"
+    if gate_log_path.exists():
+        gate_log_path.unlink()
+
+    cmd_cache: dict[str, tuple[int, float, list[str], str]] = {}
+    results: list[dict[str, Any]] = []
+    all_ok = True
+    for ph in target_phases:
+        pid = ph["id"]
+        pstate = ((state or {}).get("phases") or {}).get(pid, {})
+        start_sha = str(pstate.get("start_sha") or base_sha)
+        expanded = str(ph["strict_gate_cmd"]).replace("{base_sha}", base_sha).replace("{start_sha}", start_sha)
+        norm = " ".join(expanded.split())
+        if norm in cmd_cache:
+            rc, dur, excerpt, log_rel = cmd_cache[norm]
+            cached = True
+        else:
+            t0 = time.monotonic()
+            r = _run(expanded, cwd=root)
+            dur = round(time.monotonic() - t0, 1)
+            rc = r.returncode
+            excerpt, log_rel = ([], "")
+            if rc != 0:
+                excerpt, log_rel = _format_failure_output(
+                    r.stdout, r.stderr, gate_log_path, root, f"check-gate ({pid}): {expanded}", max_lines=25
+                )
+            cmd_cache[norm] = (rc, dur, excerpt, log_rel)
+            cached = False
+        if rc != 0:
+            all_ok = False
+        row: dict[str, Any] = {
+            "phase": pid,
+            "cmd": expanded,
+            "passed": rc == 0,
+            "exit_code": rc,
+            "duration_sec": dur,
+        }
+        if cached:
+            row["cached"] = True
+        if rc != 0:
+            row["output_tail"] = excerpt
+            row["log_file"] = log_rel
+            row["hint"] = (
+                "Baseline Gate: failed before phase edits. Scope Gate: to touched + counterpart packages/suites "
+                "if unrelated legacy suites are failing on main."
+            )
+        results.append(row)
+
+    _out(
+        {
+            "ok": all_ok,
+            "manifest": os.path.relpath(manifest_path.resolve(), root),
+            "head_sha": head,
+            "results": results,
+        },
+        exit_code=0 if all_ok else 1,
+    )
 
 
 def cmd_init(args: argparse.Namespace) -> None:
@@ -1796,6 +2206,33 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
             "max_files": max_files,
             "message": f"Phase touched {len(changed_prod_files)} non-test files (recommended cap: {max_files}); reviewer should apply elevated scrutiny.",
         })
+    # 7a-ii. Cross-package Gate: coverage drift check (warns or hard-fails when modified packages are absent from Gate:)
+    uncovered_pkgs = _detect_uncovered_gate_packages(strict_cmd, changed_prod_files)
+    strict_cov = bool(getattr(args, "strict_gate_coverage", False) or phase.get("strict_gate_coverage") or manifest.get("strict_gate_coverage"))
+    checks["gate_package_coverage"] = {
+        "uncovered_packages": uncovered_pkgs,
+        "passed": len(uncovered_pkgs) == 0,
+    }
+    if uncovered_pkgs:
+        cov_msg = (
+            f"Modified non-test package(s) {uncovered_pkgs} are not covered by `Gate:` (`{strict_cmd}`). "
+            "Add the touched package(s) to `Gate:` in `plan.md` and recompile so cross-package regressions cannot slip through."
+        )
+        if strict_cov:
+            failures.append({
+                "check": "uncovered_gate_packages",
+                "uncovered_packages": uncovered_pkgs,
+                "strict_gate_cmd": strict_cmd,
+                "message": cov_msg,
+            })
+        else:
+            warnings.append({
+                "check": "uncovered_gate_packages",
+                "uncovered_packages": uncovered_pkgs,
+                "strict_gate_cmd": strict_cmd,
+                "message": cov_msg,
+            })
+
 
     # 7b. Dead-code / placeholder markers in newly added diff lines (non-test files)
     marker_re_str = manifest.get("dead_code_marker_regex", DEFAULT_DEAD_CODE_MARKER_RE)
@@ -1871,6 +2308,7 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
             "duration_sec": strict_dur,
             "sha": head,
         }
+    if pstate.get("reviewed_sha") and pstate["reviewed_sha"] != head:
         pstate["review_pass"] = False
     _save_state(state, state_path)
 
@@ -2163,9 +2601,8 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
     if isinstance(gate_sum, dict) and gate_sum.get("sha") == head and gate_sum.get("cmd"):
         gate_block = (
             "\n## Verified Mechanical Gate (at HEAD)\n"
-            f"- Verified SHA: `{head}` (`exit 0`, {gate_sum.get('duration_sec', 0)}s)\n"
-            f"- Verified command: `{gate_sum['cmd']}`\n"
-            "- **Do NOT re-run full-package test suites already green above.** Reserve full-package runs for `check-phase`.\n"
+            f"- Mechanical gate already passed (`exit_code: 0`, {gate_sum.get('duration_sec', 0)}s) at `{head}`: `{gate_sum['cmd']}`\n"
+            "- **Do NOT re-run the full gate suite** (`go vet`, `go test ./...`, `tsc`, `eslint`, `vitest`, `pytest`) unless executing a new targeted reproducer.\n"
             "- If you run dynamic/race checks, scope them strictly to `<changed tests>` + direct sibling tests "
             "(e.g. `go test -race -run '<ChangedOrSiblingTests>' ./pkg`, `pytest <changed_test.py> -k '<filter>'`, `vitest run <changed.test.ts>`).\n"
         )
@@ -2200,7 +2637,7 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
    - Spec doc: `{state.get('spec') or '(see phase requirements below)'}`
    - Invariants doc: `{state.get('invariants') or '(none declared)'}`
    - Read changed files bottom-up (models -> logic -> handlers/UI -> tests) **plus** every declared counterpart seam file and 1–2 untouched sibling source/test files in the same package/directory (when present, to anchor local conventions, existing helpers, and table/fixture test patterns).
-3. **Read-only:** Do not edit repository source files. Write ONLY the JSON report to `{os.path.relpath(review_out_path, root)}`.
+3. **Read-only:** Do not edit repository source files. Write ONLY the JSON report to `{os.path.relpath(review_out_path, root)}` (if your agent lacks a `write` tool, emit it via `python3` `json.dumps` — e.g. `python3 -c 'import json, pathlib; report = ...; pathlib.Path("{os.path.relpath(review_out_path, root)}").write_text(json.dumps(report, indent=2) + "\\n")'` — rather than raw shell heredocs so regex escapes stay valid JSON).
 4. **Seam, test-realism & test-economy audit (`T3`–`T4`, `T10`–`T11`):**
    - For every declared counterpart seam and negative boundary below, inspect the actual test assertions.
    - If a test mocks away one side of a seam, uses static/SSR markup where interactive DOM/async behavior changed, or omits a declared negative boundary, file a finding.
@@ -2253,6 +2690,12 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
     if not packet_path.is_absolute():
         packet_path = root / packet_path
     packet_path.parent.mkdir(parents=True, exist_ok=True)
+    stdout_clobbers_packet = False
+    try:
+        if packet_path.exists():
+            stdout_clobbers_packet = os.path.samefile(sys.stdout.fileno(), packet_path)
+    except OSError:
+        stdout_clobbers_packet = False
     packet_path.write_text(prompt)
 
     pkt_out: dict[str, Any] = {
@@ -2270,6 +2713,10 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
     if delta_from_sha:
         pkt_out["delta_from_sha"] = delta_from_sha
         pkt_out["delta_changed_files"] = len(delta_changed)
+    if stdout_clobbers_packet:
+        pkt_out["stdout_redirect_guarded"] = True
+        print(json.dumps(pkt_out, indent=2), file=sys.stderr)
+        return
     _out(pkt_out)
 
 
@@ -2450,7 +2897,13 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
     if accepted:
         pstate["review_pass"] = True
         pstate["reviewed_sha"] = head
+        pstate["last_accepted_sha"] = head
         pstate["resolved_crit_high_findings"] = list(cand_list)
+        pstate["last_accepted_findings_raw"] = [
+            dict(fnd)
+            for fnd in findings
+            if str(fnd.get("severity", "")).lower() in ("medium", "low")
+        ]
         pstate["accepted_followup_findings"] = [
             {
                 "phase": args.phase_id,
@@ -2678,6 +3131,84 @@ def cmd_close_phase(args: argparse.Namespace) -> None:
                 f"Uncommitted changes in working tree: {dirty_info['blocking'][:5]} "
                 "(commit/stash own changes, or acknowledge unrelated shared-worktree files with `sg.py ignore-dirty <path>`)"
             )
+
+    verify_polish = bool(getattr(args, "verify_polish", False))
+    polished_followups: list[dict[str, Any]] = []
+    polish_sweep: list[dict[str, Any]] = []
+    polish_files: list[str] = []
+    prev_accepted_sha = str(pstate.get("last_accepted_sha") or pstate.get("reviewed_sha") or "").strip()
+
+    if verify_polish and not errors and (not pstate.get("review_pass") or pstate.get("reviewed_sha") != head):
+        max_polish_files = int(getattr(args, "max_polish_files", 3))
+        if not prev_accepted_sha:
+            errors.append(
+                "--verify-polish requires a prior accepted (0-Critical, 0-High) review on this phase, but none exists."
+            )
+        elif prev_accepted_sha != head:
+            anc = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", prev_accepted_sha, head],
+                cwd=root,
+                capture_output=True,
+                text=True,
+            )
+            if anc.returncode != 0:
+                errors.append(
+                    f"Prior accepted review SHA ({prev_accepted_sha[:10]}) is not an ancestor of HEAD ({head[:10]})."
+                )
+            else:
+                polish_files = _committed_changed_files(root, prev_accepted_sha)
+                if not polish_files:
+                    errors.append(
+                        f"No committed file changes between accepted review SHA ({prev_accepted_sha[:10]}) and HEAD ({head[:10]})."
+                    )
+                elif len(polish_files) > max_polish_files:
+                    errors.append(
+                        f"Polish delta ({prev_accepted_sha[:10]}..{head[:10]}) touched {len(polish_files)} files "
+                        f"({polish_files[:5]}), exceeding --max-polish-files={max_polish_files}. "
+                        f"Run a delta review cycle (`sg.py review-packet {args.phase_id}`) instead."
+                    )
+
+        if not errors and (
+            not pstate.get("mechanical_pass")
+            or pstate.get("checked_sha") != head
+            or not pstate.get("checked_clean", True)
+        ):
+            chk_cmd = [sys.executable, str(Path(__file__).resolve()), "check-phase", args.phase_id, "--plan", state["plan_name"]]
+            for ig in getattr(args, "ignore_dirty", None) or []:
+                chk_cmd.extend(["--ignore-dirty", ig])
+            r_chk = subprocess.run(chk_cmd, cwd=root, capture_output=True, text=True)
+            state, state_path = _load_state(root, state["plan_name"])
+            pstate = state["phases"][args.phase_id]
+            if r_chk.returncode != 0 or not pstate.get("mechanical_pass") or pstate.get("checked_sha") != head:
+                errors.append(f"Mechanical gate (`check-phase`) failed on polish commit ({head[:10]}).")
+
+        if not errors:
+            raw_acc = pstate.get("last_accepted_findings_raw") or pstate.get("accepted_followup_findings") or []
+            polish_sweep = _run_sibling_sweep(root, raw_acc, manifest.get("test_globs", DEFAULT_TEST_GLOBS))
+            polish_set = set(polish_files)
+            raw_by_id = {str(f.get("id", "?")): f for f in raw_acc}
+            for sw in polish_sweep:
+                fid = str(sw.get("finding_id", "?"))
+                src_f = _finding_file_path(str((raw_by_id.get(fid) or {}).get("file", "")))
+                if src_f in polish_set and sw.get("match_count", 0) > 0:
+                    errors.append(
+                        f"Polish sibling_sweep still matched {sw['match_count']} occurrence(s) of `{sw.get('pattern')}` for `{fid}`."
+                    )
+
+        if not errors:
+            polish_set = set(polish_files)
+            rem_followups: list[dict[str, Any]] = []
+            for item in _get_phase_followups(args.phase_id, pstate):
+                if _finding_file_path(str(item.get("file", ""))) in polish_set:
+                    polished_followups.append(item)
+                else:
+                    rem_followups.append(item)
+            pstate["accepted_followup_findings"] = rem_followups
+            pstate["polished_followup_findings"] = polished_followups
+            pstate["polish_from_reviewed_sha"] = prev_accepted_sha
+            pstate["review_pass"] = True
+            pstate["reviewed_sha"] = head
+
     if not pstate.get("mechanical_pass") or pstate.get("checked_sha") != head:
         errors.append(f"Mechanical gate not passed at current HEAD ({head[:10]}).")
     elif not pstate.get("checked_clean", True):
@@ -2726,6 +3257,12 @@ def cmd_close_phase(args: argparse.Namespace) -> None:
         "gate_duration_sec": pstate.get("gate_duration_sec"),
         "accepted_followups": phase_followups,
     }
+    if verify_polish and polish_files:
+        close_out["verified_polish"] = True
+        close_out["polish_from_reviewed_sha"] = prev_accepted_sha
+        close_out["polish_files"] = polish_files
+        close_out["polished_followups"] = polished_followups
+        close_out["polish_sibling_sweep"] = polish_sweep
     if all_closed:
         close_out["deferred_followup_ledger"] = plan_followups
     close_out.update({
@@ -2917,6 +3454,12 @@ def main() -> None:
     s.add_argument("--allow-markers", action="store_true", dest="allow_markers")
     s.add_argument("--skip-live", action="store_true", dest="skip_live")
     s.add_argument(
+        "--strict-gate-coverage",
+        action="store_true",
+        dest="strict_gate_coverage",
+        help="Hard-fail (instead of warning) if a modified non-test package is absent from Gate:",
+    )
+    s.add_argument(
         "--ignore-dirty",
         action="append",
         default=[],
@@ -2926,7 +3469,7 @@ def main() -> None:
 
     s = sub.add_parser("review-packet", parents=[plan_parent], help="Generate a targeted fresh-context reviewer prompt composing with the reviewer skill")
     s.add_argument("phase_id")
-    s.add_argument("--write-file", default="", dest="write_file")
+    s.add_argument("--out", "--write-file", default="", dest="write_file", help="Output Markdown packet path (default: .specgate/<plan>/review-packet-<phase>.md)")
     s.add_argument(
         "--ignore-dirty",
         action="append",
@@ -2960,6 +3503,20 @@ def main() -> None:
     s.add_argument("phase_id")
     s.add_argument("--skip-review", action="store_true", dest="skip_review")
     s.add_argument(
+        "--verify-polish",
+        "--amend-close",
+        action="store_true",
+        dest="verify_polish",
+        help="Verify a small (<=3 files) post-pass Medium/Low polish commit via check-phase + sibling_sweep without a full re-review",
+    )
+    s.add_argument(
+        "--max-polish-files",
+        type=int,
+        default=3,
+        dest="max_polish_files",
+        help="Max files allowed between accepted review SHA and HEAD under --verify-polish (default: 3)",
+    )
+    s.add_argument(
         "--ignore-dirty",
         action="append",
         default=[],
@@ -2983,6 +3540,15 @@ def main() -> None:
 
     s = sub.add_parser("deferred", parents=[plan_parent], help="List accepted Medium/Low follow-up findings across phases")
     s.add_argument("--markdown", action="store_true", help="Emit Markdown follow-up ledger instead of JSON")
+
+    s = sub.add_parser(
+        "check-gate",
+        parents=[plan_parent],
+        help="Dry-run a phase's strict_gate_cmd baseline in Step 0 before editing (works before or after `sg.py init`)",
+    )
+    s.add_argument("phase_id", nargs="?", default="", help="Phase ID to dry-run (omit with --all)")
+    s.add_argument("--all", action="store_true", dest="run_all", help="Dry-run all unique phase Gate: commands")
+    s.add_argument("--manifest", default="", help="Manifest path (default: active plan or .specgate/contracts.json)")
     args = p.parse_args()
     target_cwd = (getattr(args, "sub_cwd", "") or getattr(args, "top_cwd", "") or "").strip()
     if target_cwd:
@@ -2996,6 +3562,7 @@ def main() -> None:
         "validate-manifest": cmd_validate_manifest,
         "init": cmd_init,
         "start-phase": cmd_start_phase,
+        "check-gate": cmd_check_gate,
         "check-phase": cmd_check_phase,
         "review-packet": cmd_review_packet,
         "accept-review": cmd_accept_review,
