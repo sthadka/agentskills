@@ -51,6 +51,7 @@ Embed a fenced ```` ```specgate ```` JSON block anywhere in `plan.md`; `compile-
 | `ignore_dirty_globs` | `string[]` | Optional | Repo-relative paths or globs for known unrelated shared-worktree dirty files (catch-all wildcards like `*`/`**` rejected; never overrides phase diff or `counterpart_files`). |
 | `test_harness_notes` | `string[]` | Optional | Repo test-runner constraints (e.g. `MiniDom` vs `jsdom`, `@types/node` scope) rendered in `review-packet` under `Test Harness Constraints`. |
 | `dead_code_marker_regex` | `string` | Optional | Regex checked against newly added diff lines in non-test files (`""` disables). |
+| `isolation_relaxation_regex` | `string` | Optional | Regex checked against removed diff lines in non-test files to warn on copy/lock/isolation removals (`""` disables). |
 | `phases` | `Phase[]` | **Yes** | Ordered sequential phases. |
 
 ### `Phase` Object
@@ -85,6 +86,7 @@ Embed a fenced ```` ```specgate ```` JSON block anywhere in `plan.md`; `compile-
 - **Read-only toolchain gates (fast-first & legacy repos):** Order `Gate:` fast-checks-first (`typecheck && lint && unit tests && build`) and prefer read-only lockfile flags (e.g. `pnpm --frozen-lockfile`). In legacy repos with pre-existing lint/format debt, use built-in `{base_sha}` / `{start_sha}` placeholders in `Gate:` (e.g. `golangci-lint run --new-from-rev={start_sha}` or `git diff --name-only {start_sha}..HEAD | xargs ...`).
 - **Pre-existing unrelated typecheck errors on `main`:** Never drop `typecheck` from `Gate:` — filter compiler diagnostics to phase-touched paths (e.g. `tsc --noEmit | grep -E '^(src/touched/|src/other\.ts)' && exit 1 || true`) so touched files keep static typechecking.
 - **Union-extension / runtime-filter invariants:** Use `- Forbid:` (alias `- Forbid-Pattern:`) with a path scope (e.g. `- Forbid: \`ALL_COLUMN_IDS\.filter\` in \`ui/src/state/viewPrefs.ts\``) to catch stale allowlists deterministically before review.
+- **Ownership, copy-elision & concurrency phases:** State explicit RFC 2119 aliasing/immutability contracts in `Summary:` / `Negative-Boundary:` (e.g. *"Returned `Image` MUST NOT alias caller's nested pointers/slices/maps"* or *"All `Counterparts` MUST treat cached instances as immutable"*), list upstream caches and in-place mutators in `Counterparts:`, and include the language's race detector (`go test -race`, TSAN/ASAN) in `Gate:` / `Verify:`.
 ---
 
 ## Writing Unambiguous Requirements (STE-lite + RFC 2119)

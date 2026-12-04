@@ -104,6 +104,13 @@ DEFAULT_DEAD_CODE_MARKER_RE = (
     r"#\[allow\(dead_code\)\]|# noqa:\s*F841|//\s*@ts-ignore\b|\bTODO\b|\bFIXME\b|\bHACK\b|(?:^|[;{]\s*)\bvoid\s+[A-Za-z_$]\w*\s*;"
 )
 
+DEFAULT_ISOLATION_RELAXATION_RE = (
+    r"\.(?:Clone\w*|DeepCopy\w*|clone)\s*\("
+    r"|\b(?:deepCopy|deepClone|structuredClone|copy\.deepcopy|proto\.Clone)\s*\("
+    r"|\.(?:R?Lock|TryLock|lock|try_lock)\s*\("
+    r"|\bsync\.(?:Mutex|RWMutex|Map|Once)\b|\batomic\."
+)
+
 VALID_EXEC_MODES = ("direct", "swarm")
 VALID_REQ_STATUSES = ("PASS", "PARTIAL", "MISSING")
 VALID_SEVERITIES = ("critical", "high", "medium", "low", "info")
@@ -745,6 +752,34 @@ def _added_diff_lines(root: Path, start_sha: str, rel_paths: list[str] | None = 
             m = re.search(r"\+(\d+)", line)
             cur_line = int(m.group(1)) if m else 0
         elif line.startswith("+") and not line.startswith("+++"):
+            hits.append((cur_file, cur_line, line[1:]))
+            cur_line += 1
+    return hits
+
+
+def _removed_diff_lines(root: Path, start_sha: str, rel_paths: list[str] | None = None) -> list[tuple[str, int, str]]:
+    """Return list of (file, old_line_no, text) for lines removed since start_sha."""
+    if not start_sha:
+        return []
+    if rel_paths is not None and len(rel_paths) == 0:
+        return []
+    cmd = ["git", "-c", "core.quotepath=false", "diff", "-U0", start_sha]
+    if rel_paths is not None:
+        cmd.append("--")
+        cmd.extend(rel_paths)
+    r = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+    if r.returncode != 0:
+        return []
+    hits: list[tuple[str, int, str]] = []
+    cur_file = ""
+    cur_line = 0
+    for line in r.stdout.splitlines():
+        if line.startswith("--- a/"):
+            cur_file = line[6:].strip()
+        elif line.startswith("@@ "):
+            m = re.search(r"-(\d+)", line)
+            cur_line = int(m.group(1)) if m else 0
+        elif line.startswith("-") and not line.startswith("---"):
             hits.append((cur_file, cur_line, line[1:]))
             cur_line += 1
     return hits
@@ -2253,6 +2288,45 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
             })
     checks["dead_code_markers"] = {"hits": len(marker_hits), "passed": len(marker_hits) == 0}
 
+    # 7b2. Defensive copy / lock / isolation relaxation detection in removed diff lines (non-test files)
+    iso_re_str = manifest.get("isolation_relaxation_regex", DEFAULT_ISOLATION_RELAXATION_RE)
+    iso_hits: list[str] = []
+    declared_counterparts = sum(len(r.get("counterpart_files") or []) for r in phase.get("requirements", []))
+    if iso_re_str and start_sha:
+        iso_re = re.compile(iso_re_str)
+        added_by_file: dict[str, set[str]] = {}
+        for f, _, line_text in _added_diff_lines(root, start_sha, changed_prod_files):
+            added_by_file.setdefault(f, set()).add(line_text.strip())
+        for f, old_lineno, line_text in _removed_diff_lines(root, start_sha, changed_prod_files):
+            if _is_test_file(f, test_globs):
+                continue
+            stripped = line_text.strip()
+            if not stripped or stripped in added_by_file.get(f, ()):
+                continue
+            if iso_re.search(line_text):
+                iso_hits.append(f"{f}:{old_lineno}: {stripped[:100]}")
+                if len(iso_hits) >= 15:
+                    break
+        if iso_hits:
+            cp_note = (
+                " NO `counterpart_files` were declared for this phase — add upstream caches/mutators to `Counterparts:` and reviewer MUST grep repo-wide."
+                if declared_counterparts == 0
+                else f" ({declared_counterparts} counterpart file(s) declared; reviewer MUST still grep repo-wide for transitive callers, comment invariants, caches, and in-place mutators)."
+            )
+            warnings.append({
+                "check": "isolation_relaxation",
+                "hits": iso_hits,
+                "counterpart_files_declared": declared_counterparts,
+                "message": (
+                    f"Defensive copy/lock/isolation code removed in {len(iso_hits)} site(s): {iso_hits[:5]}."
+                    + cp_note
+                ),
+            })
+    checks["isolation_relaxation"] = {
+        "hits": len(iso_hits),
+        "counterpart_files_declared": declared_counterparts,
+    }
+
     # 7c. Optional live smoke command
     live_cmd = _expand_gate_cmd(str(phase.get("live_smoke_cmd", "")).strip())
     if live_cmd and not args.skip_live:
@@ -2637,10 +2711,12 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
    - Spec doc: `{state.get('spec') or '(see phase requirements below)'}`
    - Invariants doc: `{state.get('invariants') or '(none declared)'}`
    - Read changed files bottom-up (models -> logic -> handlers/UI -> tests) **plus** every declared counterpart seam file and 1–2 untouched sibling source/test files in the same package/directory (when present, to anchor local conventions, existing helpers, and table/fixture test patterns).
+   - **Exception — Ownership, Cloning, Caching, or Lock Relaxation:** If the diff removes or weakens a deep copy (`Clone*`, `deepCopy`, `structuredClone`, `copy.deepcopy`), defensive allocation, or lock on a parameter/return value (or if `isolation_relaxation` appears under `Elevated Scrutiny Warnings`), you **MUST** grep repo-wide (outside `counterpart_files`) for transitive callers, comments mentioning the symbol, caches, and in-place mutators of the affected type (e.g. `*NoClone*`, `*NoLock*`, cache stores, map/slice writes) and verify whether callers retain, cache, or concurrently mutate nested pointers, slices, or maps.
 3. **Read-only:** Do not edit repository source files. Write ONLY the JSON report to `{os.path.relpath(review_out_path, root)}` (if your agent lacks a `write` tool, emit it via `python3` `json.dumps` — e.g. `python3 -c 'import json, pathlib; report = ...; pathlib.Path("{os.path.relpath(review_out_path, root)}").write_text(json.dumps(report, indent=2) + "\\n")'` — rather than raw shell heredocs so regex escapes stay valid JSON).
 4. **Seam, test-realism & test-economy audit (`T3`–`T4`, `T10`–`T11`):**
    - For every declared counterpart seam and negative boundary below, inspect the actual test assertions.
    - If a test mocks away one side of a seam, uses static/SSR markup where interactive DOM/async behavior changed, or omits a declared negative boundary, file a finding.
+   - **Ban superficial non-mutation tests:** If the diff claims immutability/isolation via shallow copy or copy-elision, file a `high` or `medium` finding when tests only check top-level `len(...)` / `nil` after a read-only call. Require nested pointer/map non-aliasing checks (`NotSame` / identity assertions) or post-call in-place mutation of nested slices/structs/maps on shared/cached instances under `-race`.
    - Flag disproportionate test bloat (`T10` — hundreds of lines of bespoke harnesses or repetitive test boilerplate for a small/one-line change when rows in an existing table/parameterized test or shared fixture suffice) and tautological assertions (`T11` — asserting mock call wiring, grepping source text, or duplicating implementation formulas).
    - Check every async callback, timer, listener, and background worker in the diff for stale-target overwrites and overlapping-call rollback bugs.
 5. **Subtraction, convention & idiom audit (`E`, `A6`, `C8`, language modules):**

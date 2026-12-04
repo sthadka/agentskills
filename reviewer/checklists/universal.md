@@ -19,7 +19,7 @@ Always load this file. Mark checks `N/A (reason)` rather than failing when a che
 | ID | Check | Default Severity |
 |----|-------|-----------------|
 | C1 | Boundary & edge cases handled: empty/null/zero inputs, off-by-one indices, integer/float overflow, Unicode/encoding, timezone/DST assumptions | High |
-| C2 | Concurrency & async safety: no data races, TOCTOU bugs, stale closures, lost updates, or overlapping async mutations clobbering newer state | High |
+| C2 | Concurrency, ownership & async safety: no data races, TOCTOU bugs, stale closures, lost updates, overlapping async mutations clobbering newer state, or shared mutable nested pointer/map/slice aliasing introduced by removing/weakening defensive copies or locks across caches/callers | High |
 | C3 | Partial failure & atomicity: multi-step state mutations roll back cleanly or are idempotent/recoverable if an intermediate step fails | High |
 | C4 | Two-sided contract seams agree: parser↔serializer, API↔client, schema↔migration, emitter↔listener, and token↔consumer match on field names, types, ordering, and escaping | High |
 | C5 | Retries, timeouts, and backpressure bounded: external calls have explicit timeouts, non-idempotent writes are not blindly retried, and queues/buffers/caches have size bounds | High |
@@ -69,7 +69,7 @@ Always load this file. Mark checks `N/A (reason)` rather than failing when a che
 | T1 | Non-trivial packages/modules have automated test coverage — list specific coverage gaps by module | High |
 | T2 | Critical business logic and spec invariants cover both success paths AND error/boundary/edge cases | High |
 | T3 | Anti-island seam tests: two-sided contracts (parser↔serializer, API↔client, middleware↔handler, DB query↔schema) are tested together without mocking away the counterpart that could drift | High |
-| T4 | Negative-boundary tests: guards, filters, auth checks, and suppression/rollback logic have tests proving valid inputs are NOT falsely blocked or overwritten | Medium |
+| T4 | Negative-boundary & isolation tests: guards, filters, auth checks, and suppression/rollback logic prove valid inputs are NOT falsely blocked or overwritten; copy-elision/immutability claims assert nested pointer/map non-aliasing or post-call mutation under race detection (not top-level read-only `len`/equality checks alone) | Medium |
 | T5 | Tests are isolated and deterministic: no shared mutable global state, test-order dependencies, unseeded randomness, or wall-clock flakiness | Medium |
 | T6 | Mocks/stubs assert meaningful contracts (not overly permissive catch-alls that pass even when behavior breaks) | Medium |
 | T7 | Race/concurrency/sanitizer detection enabled in test suite or CI where supported by the language (`N/A` if single-threaded/unsupported) | High |

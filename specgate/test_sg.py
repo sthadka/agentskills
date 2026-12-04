@@ -1932,3 +1932,65 @@ class TestFeedbackImprovements:
         code_over, over_out = sg(repo, ["close-phase", "p1", "--verify-polish"])
         assert code_over == 1
         assert any("exceeding --max-polish-files=3" in e for e in over_out["errors"])
+
+    def test_isolation_relaxation_warns_on_removed_clone_or_lock_and_ignores_pure_move(self, repo: Path):
+        """Removing .CloneVT() / .Lock() emits isolation_relaxation warning + surfaces in review-packet; moving the same line does not."""
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Optimize image construction"}],
+            }]
+        })
+        (repo / "img.go").write_text(
+            "package img\n"
+            "func Build(in *Img) *Img {\n"
+            "    out := in.CloneVT()\n"
+            "    return out\n"
+            "}\n"
+        )
+        _git(repo, "add", "img.go")
+        _git(repo, "commit", "-q", "-m", "base with CloneVT")
+
+        assert sg(repo, ["init", "iso", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+
+        # Pure line movement (CloneVT still present verbatim) MUST NOT trigger isolation_relaxation
+        (repo / "img.go").write_text(
+            "package img\n"
+            "func Build(in *Img) *Img {\n"
+            "    // moved line\n"
+            "    out := in.CloneVT()\n"
+            "    return out\n"
+            "}\n"
+        )
+        _git(repo, "add", "img.go")
+        _git(repo, "commit", "-q", "-m", "move CloneVT line")
+        code_mv, out_mv = sg(repo, ["check-phase", "p1"])
+        assert code_mv == 0
+        assert out_mv["checks"]["isolation_relaxation"]["hits"] == 0
+        assert not any(w.get("check") == "isolation_relaxation" for w in out_mv["warnings"])
+
+        # Replacing CloneVT with shallow copy MUST trigger isolation_relaxation warning + mention 0 counterpart_files
+        (repo / "img.go").write_text(
+            "package img\n"
+            "func Build(in *Img) *Img {\n"
+            "    shallow := *in\n"
+            "    return &shallow\n"
+            "}\n"
+        )
+        _git(repo, "add", "img.go")
+        _git(repo, "commit", "-q", "-m", "replace CloneVT with shallow copy")
+        code_rm, out_rm = sg(repo, ["check-phase", "p1"])
+        assert code_rm == 0
+        assert out_rm["checks"]["isolation_relaxation"]["hits"] == 1
+        iso_warns = [w for w in out_rm["warnings"] if w.get("check") == "isolation_relaxation"]
+        assert len(iso_warns) == 1
+        assert "NO `counterpart_files`" in iso_warns[0]["message"]
+
+        code_pkt, pkt = sg(repo, ["review-packet", "p1"])
+        assert code_pkt == 0
+        pkt_text = (repo / pkt["packet_file"]).read_text()
+        assert "Defensive copy/lock/isolation code removed" in pkt_text
+        assert "Exception — Ownership, Cloning, Caching, or Lock Relaxation" in pkt_text
+        assert "Ban superficial non-mutation tests" in pkt_text
