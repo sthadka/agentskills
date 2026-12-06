@@ -73,6 +73,7 @@ flowchart TD
    python3 <skill-dir>/sg.py check-gate --all
    # Or single phase: python3 <skill-dir>/sg.py check-gate <phase-id>
    ```
+7. **Project-specific checks (optional, stack-tailored):** For stack-specific silent-failure hazards not enforced by the repo's own linter (e.g., framework ErrorBoundary fallbacks in test logs, embed-dir symlink traps, schema/route invariants), place small executable scripts (`chmod +x`) in `.specgate/checks/` (local/untracked) or a committed `Checks-Dir:` declared in `plan.md`. `check-phase` runs them automatically with `SPECGATE_PHASE_ID`, `SPECGATE_START_SHA`, `SPECGATE_HEAD_SHA`, `SPECGATE_GATE_EXIT_CODE`, `SPECGATE_GATE_LOG`, and `SPECGATE_CHANGED_FILES` (`exit 0` = pass, `exit 2` = warning forwarded into `review-packet`, any other non-zero = hard-fail). Add new checks here whenever a postmortem reveals a mechanically detectable bug class.
 ### Step 1: Initialize & Start Phase
 ```bash
 python3 <skill-dir>/sg.py init <plan-name> \
@@ -102,7 +103,7 @@ python3 .specgate/sg.py check-phase <phase-id>
 4. `must_consume_in_non_test` (non-test production consumers meeting `min_files` and `min_occurrences` / `consume_pattern`)
 5. `must_not_exist` (0 matches for banned APIs, legacy shims, or raw elements)
 6. Per-requirement `verify_cmd` (if configured)
-7. Newly added dead-code markers in diff lines (`TODO`/`FIXME`/`@ts-ignore`/`#[allow(dead_code)]`) and optional `live_smoke_cmd`
+7. Newly added dead-code markers in diff lines (`TODO`/`FIXME`/`@ts-ignore`/`#[allow(dead_code)]`), optional `live_smoke_cmd`, and executable project checks in `.specgate/checks/` (or `checks_dir`)
 
 Exceeding `max_files`, regressing `gate_duration_sec` by `>2×` or `>+15s` vs. a prior run of the same `Gate:`, or modifying a non-test package absent from a scoped `Gate:` (`uncovered_gate_packages`; pass `--strict-gate-coverage` to hard-fail) emits a **warning** in `check-phase` that is forwarded into `review-packet` for elevated scrutiny.
 
@@ -157,7 +158,7 @@ When operating in a shared worktree containing unrelated uncommitted work from t
   - Ignored untracked files cannot satisfy `must_define`/`must_consume_in_non_test`, and tracked ignored files are checked against `HEAD` rather than uncommitted working-tree bytes.
   - `review-packet` lists excluded unrelated dirty files under `Shared Worktree Context` so the fresh reviewer verifies the phase strictly against committed `HEAD`.
 - **Multiple SpecGate plans / parallel agents:**
-  - For two agents actively committing or running builds in parallel, use a separate `git worktree` per agent (`git worktree add ../<wt> -b <branch>`) so `HEAD`, builds, and `.specgate/` stay isolated. **Ask the user before creating/switching to a new worktree** (a fresh worktree puts commits on a separate branch outside the user's open directory and does not copy untracked `.env`/`.venv`/`node_modules` or build/embed outputs like `dist/` — copy or build `go:embed` dirs like `ui/dist` as real directories rather than symlinks).
+  - For two agents actively committing or running builds in parallel, use a separate `git worktree` per agent (`git worktree add ../<wt> -b <branch>`) so `HEAD`, builds, and `.specgate/` stay isolated. **Ask the user before creating/switching to a new worktree** (a fresh worktree puts commits on a separate branch outside the user's open directory and does not copy untracked `.env`/`.venv`/`node_modules` or build/embed outputs like `dist/` — copy or build embedded asset/build dirs as real directories rather than symlinks).
   - When multiple SpecGate plans coexist in the same checkout, pass `--plan <plan-name>` (before or after the subcommand) or set `SPECGATE_PLAN=<plan-name>` so commands target `.specgate/<plan-name>/state.json` directly instead of fighting over `.specgate/active-plan`.
 
 ---

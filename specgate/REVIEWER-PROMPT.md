@@ -22,6 +22,7 @@ SpecGate does **not** duplicate tech-stack review checklists. Instead, every pha
    - If a test mocks away one side of a declared counterpart seam, file a finding.
    - If interactive UI, keyboard, or async behavior has only static/SSR markup tests, file a finding.
    - If a declared negative boundary has no explicit assertion, file a finding.
+   - For changed exported contracts/components with optional parameters or props, verify 1-hop callers wire them, child wrappers react to prop updates, and tests cover the omitted/default path — not just populated fixtures.
    - **Ban superficial non-mutation tests:** If the diff claims immutability/isolation via shallow copy or copy-elision, file a `high` or `medium` finding when tests only assert top-level `len(...)` / `nil` after a read-only call; require nested pointer/map non-aliasing checks (`NotSame` / identity assertions) or post-call in-place mutation of nested slices/structs/maps under `-race`.
    - Check test proportionality and signal density (`T10`–`T11`): flag hundreds of lines of bespoke harnesses or repetitive tests for a small/one-line change when rows in an existing table/parameterized test or shared fixture suffice, and flag tautological assertions (mock-wiring checks, source-text greps, duplicated implementation formulas).
 5. **Apply the subtraction, convention & idiom check (`E`, `A6`, `C8`, language modules):**
@@ -31,7 +32,7 @@ SpecGate does **not** duplicate tech-stack review checklists. Instead, every pha
    - State the concrete failure first (`file:line` + observed behavior vs required behavior).
    - Write `recommendation` as short active-voice imperatives (one fix action per sentence), naming exact symbols and any counterpart file that must stay aligned.
    - Include an explicit `Do not ...` guardrail when a naive fix could cause a regression.
-   - Attach `sibling_pattern` + `scope_paths` for every non-unique finding so `sg.py accept-review` sweeps all sibling occurrences automatically. Target the specific anti-pattern, symbol, or component callsite (e.g. `<IssueListView\b`, `nextLinkHeaderURL\(`) — NEVER generic language/framework keywords (`useCallback\(`, `useEffect\(`, `if `, `return `).
+   - Attach `sibling_pattern` + `scope_paths` for every non-unique finding so `sg.py accept-review` sweeps all sibling occurrences automatically. Target the specific anti-pattern, symbol, or component callsite (e.g. `<DataTable\b`, `parseAuthHeader\(`) — NEVER generic language/framework keywords (`useCallback\(`, `useEffect\(`, `if `, `return `).
    - **Emit valid JSON cleanly:** Write ONLY to `expected_review_json`. If running in a read-only harness without a `write` tool (e.g. `omp` `reviewer` with `bash`), write the JSON via `python3` (`json.dumps`) rather than raw shell heredocs so quotes and regex backslashes in `sibling_pattern` never produce invalid JSON.
 
 ---

@@ -2096,3 +2096,84 @@ class TestFeedbackImprovements:
         # Adding an unrun colocated test in ui/src/core MUST still warn even with npm run lint && npm run build!
         (repo / "ui" / "src" / "core" / "api.test.ts").write_text("test('api', () => {});\n")
         assert sg_mod._detect_uncovered_gate_packages(cmd_with_build, changed_ts, root=repo) == ["ui/src/core"]
+
+    def test_project_checks_dir_pass_warn_fail_and_custom_checks_dir(self, repo: Path):
+        """check-phase executes project checks in .specgate/checks/ and manifest checks_dir (0=pass, 2=warn->review-packet, 1=fail)."""
+        plan = repo / "plan.md"
+        plan.write_text(
+            "# Project Checks Plan\n"
+            "- Checks-Dir: `scripts/sg-checks`\n\n"
+            "## Phase p1: Core\n"
+            "- Mode: direct\n"
+            "- Gate: `python3 -c 'import sys; sys.stderr.write(\"FALLBACK_TRIGGERED\\n\")'`\n\n"
+            "### REQ-1: Core handler\n"
+            "- Summary: `run` MUST handle input cleanly.\n"
+        )
+        code_cmp, cmp_out = sg(repo, ["compile-manifest", "plan.md", "--no-vale", "--out", ".specgate/contracts.json"])
+        assert code_cmp == 0
+        compiled = json.loads((repo / ".specgate/contracts.json").read_text())
+        assert compiled["checks_dir"] == "scripts/sg-checks"
+
+        assert sg(repo, ["init", "pchecks", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+
+        (repo / "src").mkdir()
+        (repo / "src" / "app.py").write_text("def run():\n    return 1\n")
+        _git(repo, "add", "src/app.py")
+        _git(repo, "commit", "-q", "-m", "add app")
+
+        # 1. Local .specgate/checks/ script reads SPECGATE_GATE_LOG & SPECGATE_CHANGED_FILES, exits 2 -> warning!
+        local_checks = repo / ".specgate" / "checks"
+        local_checks.mkdir(parents=True)
+        (local_checks / "README.md").write_text("non-executable doc ignored\n")
+        (local_checks / ".hidden.sh").write_text("#!/bin/sh\nexit 1\n")
+        (local_checks / ".hidden.sh").chmod(0o755)
+
+        warn_script = local_checks / "10-gate-log-warn.py"
+        warn_script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, sys\n"
+            "log = pathlib.Path(os.environ['SPECGATE_GATE_LOG']).read_text()\n"
+            "changed = pathlib.Path(os.environ['SPECGATE_CHANGED_FILES']).read_text().splitlines()\n"
+            "assert 'src/app.py' in changed, changed\n"
+            "if 'FALLBACK_TRIGGERED' in log:\n"
+            "    print('Fallback detected in gate output')\n"
+            "    sys.exit(2)\n"
+        )
+        warn_script.chmod(0o755)
+
+        # 2. Committed checks_dir script exits 0 -> pass
+        custom_checks = repo / "scripts" / "sg-checks"
+        custom_checks.mkdir(parents=True)
+        pass_script = custom_checks / "20-pass.sh"
+        pass_script.write_text("#!/bin/sh\n[ -n \"$SPECGATE_PHASE_ID\" ] && [ -n \"$SPECGATE_HEAD_SHA\" ]\n")
+        pass_script.chmod(0o755)
+        _git(repo, "add", "scripts/sg-checks/20-pass.sh")
+        _git(repo, "commit", "-q", "-m", "add committed check")
+
+        code_chk, chk = sg(repo, ["check-phase", "p1"])
+        assert code_chk == 0
+        assert chk["checks"]["project_checks"]["count"] == 2
+        assert chk["checks"]["project_checks"]["passed"] is True
+        assert any(
+            w.get("check") == "project_check" and "Fallback detected in gate output" in w.get("message", "")
+            for w in chk["warnings"]
+        )
+
+        code_pkt, pkt = sg(repo, ["review-packet", "p1"])
+        assert code_pkt == 0
+        pkt_text = (repo / pkt["packet_file"]).read_text()
+        assert "Fallback detected in gate output" in pkt_text
+        assert "omitted/default path" in pkt_text
+
+        # 3. Failing script (exit 1) hard-blocks check-phase
+        fail_script = local_checks / "30-fail.sh"
+        fail_script.write_text("#!/bin/sh\necho 'forbidden runtime state' >&2\nexit 1\n")
+        fail_script.chmod(0o755)
+        code_fail, chk_fail = sg(repo, ["check-phase", "p1"])
+        assert code_fail == 1
+        assert chk_fail["checks"]["project_checks"]["passed"] is False
+        assert any(
+            f.get("check") == "project_check" and f.get("script") == ".specgate/checks/30-fail.sh"
+            for f in chk_fail["failures"]
+        )

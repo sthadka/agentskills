@@ -22,6 +22,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -827,6 +828,7 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
     phases: list[dict[str, Any]] = []
     ignore_dirty_globs: list[str] = []
     test_harness_notes: list[str] = []
+    checks_dirs: list[str] = []
     cur_phase: dict[str, Any] | None = None
     cur_req: dict[str, Any] | None = None
     phase_re = re.compile(r"^#{2,3}\s+Phase\s+([A-Za-z0-9._-]+)(?:\s*[:—-]\s*(.+))?$", re.IGNORECASE)
@@ -867,6 +869,13 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
                 elif top_key in ("test-harness", "test_harness", "test-harness-notes", "test_harness_notes"):
                     if top_val and top_val not in test_harness_notes:
                         test_harness_notes.append(top_val)
+                elif top_key in ("checks-dir", "checks_dir"):
+                    toks = _extract_backtick_tokens(top_val) or [
+                        v.strip() for v in top_val.split(",") if v.strip()
+                    ]
+                    for t in toks:
+                        if t not in checks_dirs:
+                            checks_dirs.append(t)
             continue
         rm = req_heading_re.match(line) or req_bullet_re.match(line)
         if rm:
@@ -951,6 +960,8 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
         result["ignore_dirty_globs"] = ignore_dirty_globs
     if test_harness_notes:
         result["test_harness_notes"] = test_harness_notes
+    if checks_dirs:
+        result["checks_dir"] = checks_dirs[0] if len(checks_dirs) == 1 else checks_dirs
     return result
 
 
@@ -1336,6 +1347,13 @@ def validate_manifest_data(data: dict[str, Any]) -> tuple[list[str], list[str]]:
                 if err:
                     errors.append(f"ignore_dirty_globs: {err}")
 
+    checks_dir = data.get("checks_dir")
+    if checks_dir is not None:
+        if isinstance(checks_dir, str):
+            if not checks_dir.strip():
+                errors.append("'checks_dir' must be a non-empty path string or array of path strings.")
+        elif not isinstance(checks_dir, list) or not all(isinstance(x, str) and x.strip() for x in checks_dir):
+            errors.append("'checks_dir' must be a non-empty path string or array of path strings.")
     seen_phases: set[str] = set()
     seen_reqs: set[str] = set()
 
@@ -2415,6 +2433,80 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
                 "output_tail": excerpt,
                 "log_file": log_rel,
             })
+    # 7d. Project-specific executable checks (.specgate/checks/* + optional manifest checks_dir)
+    check_dir_specs: list[str] = [f"{SPECGATE_DIR}/checks"]
+    raw_cdirs = manifest.get("checks_dir")
+    if isinstance(raw_cdirs, str) and raw_cdirs.strip():
+        check_dir_specs.append(raw_cdirs.strip())
+    elif isinstance(raw_cdirs, list):
+        check_dir_specs.extend(str(d).strip() for d in raw_cdirs if str(d).strip())
+    project_scripts: list[Path] = []
+    seen_scripts: set[Path] = set()
+    root_res = root.resolve()
+    for cdir in check_dir_specs:
+        dpath = (root / cdir).resolve()
+        try:
+            dpath.relative_to(root_res)
+        except ValueError:
+            continue
+        if not dpath.is_dir():
+            continue
+        for child in sorted(dpath.iterdir(), key=lambda p: p.name):
+            if child.name.startswith(".") or not child.is_file() or not os.access(child, os.X_OK):
+                continue
+            if child not in seen_scripts:
+                seen_scripts.add(child)
+                project_scripts.append(child)
+    if project_scripts:
+        pc_results: list[dict[str, Any]] = []
+        with tempfile.TemporaryDirectory(prefix="specgate-checks-") as tmp_dir:
+            tmp_p = Path(tmp_dir)
+            gate_log_tmp = tmp_p / "gate.log"
+            gate_combined = (r_strict.stdout or "") + ("\n" if r_strict.stdout and r_strict.stderr else "") + (r_strict.stderr or "")
+            gate_log_tmp.write_text(gate_combined)
+            changed_tmp = tmp_p / "changed-files.txt"
+            changed_tmp.write_text("\n".join(changed_prod_files) + ("\n" if changed_prod_files else ""))
+            check_env = dict(os.environ)
+            check_env.update({
+                "SPECGATE_PHASE_ID": args.phase_id,
+                "SPECGATE_START_SHA": start_sha,
+                "SPECGATE_HEAD_SHA": _head_sha(root),
+                "SPECGATE_GATE_EXIT_CODE": str(r_strict.returncode),
+                "SPECGATE_GATE_LOG": str(gate_log_tmp),
+                "SPECGATE_CHANGED_FILES": str(changed_tmp),
+            })
+            for script in project_scripts:
+                rel_script = script.relative_to(root_res).as_posix()
+                r_pc = subprocess.run([str(script)], cwd=root, env=check_env, capture_output=True, text=True)
+                pc_results.append({
+                    "script": rel_script,
+                    "exit_code": r_pc.returncode,
+                    "status": "pass" if r_pc.returncode == 0 else ("warn" if r_pc.returncode == 2 else "fail"),
+                })
+                if r_pc.returncode == 2:
+                    msg_txt = ((r_pc.stdout or "") + ("\n" if r_pc.stdout and r_pc.stderr else "") + (r_pc.stderr or "")).strip()
+                    warnings.append({
+                        "check": "project_check",
+                        "script": rel_script,
+                        "exit_code": 2,
+                        "message": f"Project check `{rel_script}` warned: {msg_txt[:300] or '(no output)'}",
+                    })
+                elif r_pc.returncode != 0:
+                    excerpt, log_rel = _format_failure_output(
+                        r_pc.stdout, r_pc.stderr, gate_log_path, root, f"project_check: {rel_script}", max_lines=15
+                    )
+                    failures.append({
+                        "check": "project_check",
+                        "script": rel_script,
+                        "exit_code": r_pc.returncode,
+                        "output_tail": excerpt,
+                        "log_file": log_rel,
+                    })
+        checks["project_checks"] = {
+            "count": len(pc_results),
+            "passed": all(r["exit_code"] in (0, 2) for r in pc_results),
+            "results": pc_results,
+        }
 
     post_dirty_info = _classify_dirty_files(
         root,
@@ -2794,6 +2886,7 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
 4. **Seam, test-realism & test-economy audit (`T3`–`T4`, `T10`–`T11`):**
    - For every declared counterpart seam and negative boundary below, inspect the actual test assertions.
    - If a test mocks away one side of a seam, uses static/SSR markup where interactive DOM/async behavior changed, or omits a declared negative boundary, file a finding.
+   - For changed exported contracts/components with optional parameters or props, verify 1-hop callers wire them, child wrappers react to prop updates, and tests cover the omitted/default path — not just populated fixtures.
    - **Ban superficial non-mutation tests:** If the diff claims immutability/isolation via shallow copy or copy-elision, file a `high` or `medium` finding when tests only check top-level `len(...)` / `nil` after a read-only call. Require nested pointer/map non-aliasing checks (`NotSame` / identity assertions) or post-call in-place mutation of nested slices/structs/maps on shared/cached instances under `-race`.
    - Flag disproportionate test bloat (`T10` — hundreds of lines of bespoke harnesses or repetitive test boilerplate for a small/one-line change when rows in an existing table/parameterized test or shared fixture suffice) and tautological assertions (`T11` — asserting mock call wiring, grepping source text, or duplicating implementation formulas).
    - Check every async callback, timer, listener, and background worker in the diff for stale-target overwrites and overlapping-call rollback bugs.
@@ -2803,7 +2896,7 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
 6. **Concrete findings & class-wide sibling sweep:**
    - Write each `issue` with exact `file:line`, observed behavior, and required behavior.
    - Write each `recommendation` as short active-voice imperatives naming exact symbols and any counterpart file that must stay aligned; add a `Do not ...` guardrail if a naive fix risks a regression.
-   - Include `sibling_pattern` and `scope_paths` on every non-unique finding so `sg.py accept-review` sweeps all sibling sites in the module. Target the specific anti-pattern, symbol, or component callsite (e.g. `<IssueListView\\b` or `nextLinkHeaderURL\\(`) — NEVER generic language/framework keywords (`useCallback\\(`, `useEffect\\(`, `if `, `return `).
+   - Include `sibling_pattern` and `scope_paths` on every non-unique finding so `sg.py accept-review` sweeps all sibling sites in the module. Target the specific anti-pattern, symbol, or component callsite (e.g. `<DataTable\\b` or `parseAuthHeader\\(`) — NEVER generic language/framework keywords (`useCallback\\(`, `useEffect\\(`, `if `, `return `).
 7. **Objective pass gate (no float score gating):** Phase passes ONLY if `critical == 0`, `high == 0`, `medium <= {thresholds['max_medium']}`, `untraced == 0`, and `100%` of phase requirements are `PASS` in `traceability`. Optional `score` is telemetry only.
 {delta_block}{gate_block}{carry_block}{warn_block}{harness_block}{shared_wt_block}
 ## Phase Requirements to Trace (EVERY ID must appear in `traceability`)

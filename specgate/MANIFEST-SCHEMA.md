@@ -16,7 +16,7 @@ python3 <skill-dir>/sg.py compile-manifest plan.md --out .specgate/contracts.jso
 ```markdown
 # Design System & Review Convergence
 - Ignore-Dirty: `ui/pnpm-lock.yaml`
-- Test-Harness: `ui/src/**/*.test.tsx` runs under lightweight MiniDom (no jsdom `.click()` or `@types/node`)
+- Test-Harness: `ui/src/**/*.test.tsx` runs under a lightweight DOM stub (no full browser layout or `@types/node`)
 
 ## Phase phase-1-tokens: Typography & Density Tokens
 - Mode: direct
@@ -46,10 +46,11 @@ Embed a fenced ```` ```specgate ```` JSON block anywhere in `plan.md`; `compile-
 |---|---|---|---|
 | `name` | `string` | Optional | Human-readable plan title |
 | `test_globs` | `string[]` | Optional | Test file globs excluded from `must_define` & `must_consume_in_non_test`. Defaults cover `*_test.*`, `*.test.*`, `*.spec.*`, `test_*.*`, `*/test/*`, `*/tests/*`, `*/__tests__/*`, `*/testdata/*`, `*/fixtures/*`. |
-| `asset_globs` | `string[]` | Optional | Additional static/binary/generated globs merged with defaults (fonts, images, `LICENSE*`, lockfiles) and excluded from `blast_radius` (`max_files`), e.g. `["ui/bindings/**"]`. |
+| `asset_globs` | `string[]` | Optional | Additional static/binary/generated globs merged with defaults (fonts, images, `LICENSE*`, lockfiles) and excluded from `blast_radius` (`max_files`), e.g. `["gen/**"]`. |
 | `ignore_dirs` | `string[]` | Optional | Additional ignored directories merged with `.git`, `node_modules`, `dist`, `target`, `vendor`, `.venv`, etc. |
 | `ignore_dirty_globs` | `string[]` | Optional | Repo-relative paths or globs for known unrelated shared-worktree dirty files (catch-all wildcards like `*`/`**` rejected; never overrides phase diff or `counterpart_files`). |
-| `test_harness_notes` | `string[]` | Optional | Repo test-runner constraints (e.g. `MiniDom` vs `jsdom`, `@types/node` scope) rendered in `review-packet` under `Test Harness Constraints`. |
+| `test_harness_notes` | `string[]` | Optional | Repo test-runner constraints (e.g. `happy-dom` vs `jsdom`, `@types/node` scope) rendered in `review-packet` under `Test Harness Constraints`. |
+| `checks_dir` | `string \| string[]` | Optional | Additional repo-relative directory (or list) of executable project-specific check scripts run alongside `.specgate/checks/` (`exit 0` pass, `2` warn, non-zero fail). Compiled from top-level `Checks-Dir:` in `plan.md`. |
 | `dead_code_marker_regex` | `string` | Optional | Regex checked against newly added diff lines in non-test files (`""` disables). |
 | `isolation_relaxation_regex` | `string` | Optional | Regex checked against removed diff lines in non-test files to warn on copy/lock/isolation removals (`""` disables). |
 | `phases` | `Phase[]` | **Yes** | Ordered sequential phases. |
@@ -80,7 +81,7 @@ Embed a fenced ```` ```specgate ```` JSON block anywhere in `plan.md`; `compile-
 | `verify_cmd` | `string` | Optional | Targeted executable test/check command run by `sg.py check-phase`. Omit when `strict_gate_cmd` already runs the same test files (identical commands within a phase are deduplicated automatically). |
 
 ### Common Patterns
-- **Multi-phase producer → consumer:** When Phase N builds a pure module (`commentTree.ts`) and Phase N+1 wires it into the app (`ActivityStream.tsx`), use `Consume: \`buildCommentTree\` (>=1 file, min_occurrences: 2)` in Phase N and `(>=2 files)` in Phase N+1.
+- **Multi-phase producer → consumer:** When Phase N builds a pure module (`tree.ts`) and Phase N+1 wires it into the app (`FeedView.tsx`), use `Consume: \`buildTree\` (>=1 file, min_occurrences: 2)` in Phase N and `(>=2 files)` in Phase N+1.
 - **Inferred return types, internal helpers & facade wrappers in `Consume:`:** Scope `Define:`/`Consume:` to **cross-package, exported, or CLI contract boundaries** rather than inferred return-struct types (e.g. Go `res, err := RunScenario(...)`) or unexported internal helpers whose file placement may shift; use `regex` alternation (`Consume: \`Helper\|Facade\` (>=2 files, regex)`) when callers go through a wrapper.
 - **UI `live_smoke_cmd`:** Point `Live:` at a fast headless/HTTP check (e.g. `node scripts/smoke-ui.mjs` navigating changed routes and asserting 0 `pageerror` / 0 `console.error`, or `curl -sf http://localhost:5173/health`) so `check-phase` verifies the real rendered surface.
 - **Read-only toolchain gates (fast-first & legacy repos):** Order `Gate:` fast-checks-first (`typecheck && lint && unit tests && build`) and prefer read-only lockfile flags (e.g. `pnpm --frozen-lockfile`). In legacy repos with pre-existing lint/format debt, use built-in `{base_sha}` / `{start_sha}` placeholders in `Gate:` (e.g. `golangci-lint run --new-from-rev={start_sha}` or `git diff --name-only {start_sha}..HEAD | xargs ...`).
