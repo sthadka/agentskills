@@ -47,6 +47,11 @@ cp -rf source dest          # NOT: cp -r source dest
 - `apt-get` - use `-y` flag
 - `brew` - use `HOMEBREW_NO_AUTO_UPDATE=1` env var
 
+## Keeping Skills Generic
+
+- Keep every skill in this repo generic and language/framework-agnostic.
+- When applying session feedback to improve a skill, adopt only universal, reusable improvements; ignore or reject anything that would require hardcoding project-specific rules, symbols, paths, or framework-specific heuristics into the skill (route project-specific invariants through project-local hooks such as `.specgate/checks/` instead).
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:7510c1e2 -->
 ## Beads Issue Tracker
 
