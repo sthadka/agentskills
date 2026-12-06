@@ -2177,3 +2177,46 @@ class TestFeedbackImprovements:
             f.get("check") == "project_check" and f.get("script") == ".specgate/checks/30-fail.sh"
             for f in chk_fail["failures"]
         )
+
+    def test_test_category_finding_on_prod_file_satisfied_by_sibling_test_delta(self, repo: Path):
+        """A category='test' finding pointing at foo.go is satisfied when foo_test.go is edited in the fix cycle."""
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Command handler"}],
+            }]
+        })
+        assert sg(repo, ["init", "testcat", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        (repo / "cmd.go").write_text("package cmd\nfunc Run() {}\n")
+        (repo / "cmd_test.go").write_text("package cmd\nfunc TestRun() {}\n")
+        _git(repo, "add", "cmd.go", "cmd_test.go")
+        _git(repo, "commit", "-q", "-m", "initial")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        _, pkt1 = sg(repo, ["review-packet", "p1"])
+        rev = repo / pkt1["expected_review_json"]
+        rev.write_text(json.dumps({
+            "phase_id": "p1",
+            "reviewed_sha": pkt1["reviewed_sha"],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "cmd.go:2"}],
+            "findings": [{
+                "id": "F1",
+                "severity": "high",
+                "category": "test",
+                "file": "cmd.go:2",
+                "issue": "Missing edge-case unit test for Run()",
+                "recommendation": "Add edge-case test in cmd_test.go",
+            }],
+            "summary": "Needs test coverage.",
+        }))
+        assert sg(repo, ["accept-review", "p1", str(rev)])[0] == 1
+
+        # Fix only cmd_test.go (not cmd.go) -> review-packet succeeds without --ack-untouched and marks test_only_delta=True
+        (repo / "cmd_test.go").write_text("package cmd\nfunc TestRun() { /* edge case */ }\n")
+        _git(repo, "add", "cmd_test.go")
+        _git(repo, "commit", "-q", "-m", "add edge-case test")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        code_pkt2, pkt2 = sg(repo, ["review-packet", "p1"])
+        assert code_pkt2 == 0
+        assert pkt2["test_only_delta"] is True

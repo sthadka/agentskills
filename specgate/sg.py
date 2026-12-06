@@ -2640,6 +2640,7 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
                     {
                         "id": fnd.get("id", "?"),
                         "severity": str(fnd.get("severity", "?")).lower(),
+                        "category": str(fnd.get("category", "")).lower(),
                         "file": fnd.get("file", ""),
                         "issue": str(fnd.get("issue", ""))[:160],
                         "recommendation": str(fnd.get("recommendation", ""))[:160],
@@ -2775,12 +2776,29 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
                     ack_map[raw_ack.strip()] = "acknowledged"
 
             # Enforce "No Trickle-Fix": every prior critical/high finding's file must be touched (or acked).
+            test_globs = manifest.get("test_globs", DEFAULT_TEST_GLOBS)
+            delta_test_files = [f for f in delta_changed if _is_test_file(f, test_globs)]
+
+            def _finding_touched_in_delta(pf: dict[str, Any], fpath: str) -> bool:
+                if fpath in delta_changed_set:
+                    return True
+                if pf.get("category") in ("test", "testing") and delta_test_files:
+                    pdir = Path(fpath).parent
+                    pstem = Path(fpath).stem
+                    for tf in delta_test_files:
+                        tp = Path(tf)
+                        if tp.parent == pdir or tp.parent.parent == pdir:
+                            return True
+                        if pstem and pstem in tp.stem:
+                            return True
+                return False
+
             untouched_blocking: list[dict[str, Any]] = []
             crit_high = [pf for pf in prior_findings if pf.get("severity") in ("critical", "high")]
             for pf in crit_high:
                 fpath = _finding_file_path(pf.get("file", ""))
                 fid = str(pf.get("id", "?"))
-                if fpath and (root / fpath).exists() and fpath not in delta_changed_set and fid not in ack_map:
+                if fpath and (root / fpath).exists() and not _finding_touched_in_delta(pf, fpath) and fid not in ack_map:
                     untouched_blocking.append(pf)
             if not crit_high and not pstate.get("review_pass", False):
                 meds = [pf for pf in prior_findings if pf.get("severity") == "medium"]
@@ -2788,7 +2806,7 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
                     pf for pf in meds
                     if (fpath := _finding_file_path(pf.get("file", "")))
                     and (root / fpath).exists()
-                    and fpath not in delta_changed_set
+                    and not _finding_touched_in_delta(pf, fpath)
                     and str(pf.get("id", "?")) not in ack_map
                 ]
                 if len(untouched_meds) > int(thresholds.get("max_medium", 2)):
@@ -3130,6 +3148,7 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
         {
             "id": fnd.get("id", "?"),
             "severity": str(fnd.get("severity", "?")).lower(),
+            "category": str(fnd.get("category", "")).lower(),
             "file": fnd.get("file", ""),
             "issue": str(fnd.get("issue", ""))[:160],
             "recommendation": str(fnd.get("recommendation", ""))[:160],
