@@ -104,7 +104,7 @@ python3 .specgate/sg.py check-phase <phase-id>
 6. Per-requirement `verify_cmd` (if configured)
 7. Newly added dead-code markers in diff lines (`TODO`/`FIXME`/`@ts-ignore`/`#[allow(dead_code)]`) and optional `live_smoke_cmd`
 
-Exceeding `max_files`, regressing `gate_duration_sec` by `>2×` or `>+15s` vs. the previous phase, or modifying a non-test package absent from a scoped `Gate:` (`uncovered_gate_packages`; pass `--strict-gate-coverage` to hard-fail) emits a **warning** in `check-phase` that is forwarded into `review-packet` for elevated scrutiny.
+Exceeding `max_files`, regressing `gate_duration_sec` by `>2×` or `>+15s` vs. a prior run of the same `Gate:`, or modifying a non-test package absent from a scoped `Gate:` (`uncovered_gate_packages`; pass `--strict-gate-coverage` to hard-fail) emits a **warning** in `check-phase` that is forwarded into `review-packet` for elevated scrutiny.
 
 ### Step 4: Targeted Fresh-Context Review (Powered by `reviewer` Skill)
 ```bash
@@ -115,7 +115,7 @@ python3 .specgate/sg.py review-packet <phase-id>
 
 Spawn a **fresh, read-only reviewer subagent** with zero implementation history, pointing it at `.specgate/<plan>/review-packet-<phase-id>.md`. The packet instructs the reviewer to:
 - Load **`reviewer/SKILL.md` + `reviewer/CHECKLIST-CATALOG.md`** and select only the stack modules relevant to this phase's diff (Universal `C, S, U, E, T, A, P, D` + touched stack modules).
-- Inspect `git diff <start_sha>..HEAD` + every declared `counterpart_files` + 1–2 sibling files in the same package (targeted to the phase — never a slow whole-repo audit). `review-packet` embeds the verified `check-phase` `HEAD` SHA + command (`Verified Mechanical Gate (at HEAD)` — instructing the reviewer to scope any dynamic `-race`/test checks to `<changed tests>` rather than re-running full package suites) and `Carry-Forward Invariants` from prior phases' resolved Critical/High findings. On fix cycles (`accept-review` followed by new commits), `review-packet` automatically adds a `Fix-Cycle Delta Context` section with `git diff <prev_reviewed_sha>..HEAD` + prior findings so round 2+ focuses on the delta instead of re-auditing unchanged files.
+- Inspect `git diff <start_sha>..HEAD` + every declared `counterpart_files` + 1–2 sibling files in the same package (targeted to the phase — never a slow whole-repo audit). `review-packet` embeds the verified `check-phase` `HEAD` SHA + command (`Verified Mechanical Gate (at HEAD)` — instructing the reviewer to scope any dynamic `-race`/test checks to `<changed tests>` rather than re-running full package suites) and `Carry-Forward Invariants` from prior phases' resolved Critical/High findings. On fix cycles (`accept-review` followed by new commits), `review-packet` automatically adds a `Fix-Cycle Delta Context` section with `git diff <prev_reviewed_sha>..HEAD` + prior findings so round 2+ focuses on the delta instead of re-auditing unchanged files (and marks test-only deltas so the reviewer skips unchanged production files and checklist catalogs).
 - Audit real test assertions and test proportionality (`T10`–`T11`) against every declared `counterparts` seam and `negative_boundaries` item, plus run the subtraction/convention/idiom check (`E`, `A6`, `C8`, language idioms).
 - Write the strict JSON report to `expected_review_json` (including `sibling_pattern` + `scope_paths` for every finding).
 
@@ -157,7 +157,7 @@ When operating in a shared worktree containing unrelated uncommitted work from t
   - Ignored untracked files cannot satisfy `must_define`/`must_consume_in_non_test`, and tracked ignored files are checked against `HEAD` rather than uncommitted working-tree bytes.
   - `review-packet` lists excluded unrelated dirty files under `Shared Worktree Context` so the fresh reviewer verifies the phase strictly against committed `HEAD`.
 - **Multiple SpecGate plans / parallel agents:**
-  - For two agents actively committing or running builds in parallel, use a separate `git worktree` per agent (`git worktree add ../<wt> -b <branch>`) so `HEAD`, builds, and `.specgate/` stay isolated. **Ask the user before creating/switching to a new worktree** (a fresh worktree puts commits on a separate branch outside the user's open directory and does not copy untracked `.env`/`.venv`/`node_modules` or build/embed outputs like `dist/`).
+  - For two agents actively committing or running builds in parallel, use a separate `git worktree` per agent (`git worktree add ../<wt> -b <branch>`) so `HEAD`, builds, and `.specgate/` stay isolated. **Ask the user before creating/switching to a new worktree** (a fresh worktree puts commits on a separate branch outside the user's open directory and does not copy untracked `.env`/`.venv`/`node_modules` or build/embed outputs like `dist/` — copy or build `go:embed` dirs like `ui/dist` as real directories rather than symlinks).
   - When multiple SpecGate plans coexist in the same checkout, pass `--plan <plan-name>` (before or after the subcommand) or set `SPECGATE_PLAN=<plan-name>` so commands target `.specgate/<plan-name>/state.json` directly instead of fighting over `.specgate/active-plan`.
 
 ---

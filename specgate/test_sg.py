@@ -1527,16 +1527,17 @@ class TestFeedbackImprovements:
 
     def test_five_run3_improvements_duration_carryforward_deferred_and_pretty_triage(self, repo: Path):
         """Verifies gate_duration_regression, carry_forward_invariants, scoped Verified Mechanical Gate, --pretty/stderr triage, and deferred Medium/Low ledger."""
+        shared_gate = "python3 -c 'import os, time; time.sleep(float(os.environ.get(\"TEST_GATE_SLEEP\", \"0.15\")))'"
         _write_manifest(repo, {
             "phases": [
                 {
                     "id": "p1",
-                    "strict_gate_cmd": "python3 -c 'import time; time.sleep(0.15)'",
+                    "strict_gate_cmd": shared_gate,
                     "requirements": [{"id": "REQ-1", "summary": "Phase 1 lifecycle"}],
                 },
                 {
                     "id": "p2",
-                    "strict_gate_cmd": "python3 -c 'import time; time.sleep(1.35)'",
+                    "strict_gate_cmd": shared_gate,
                     "requirements": [{"id": "REQ-2", "summary": "Phase 2 mock-oidc"}],
                 },
             ]
@@ -1640,8 +1641,8 @@ class TestFeedbackImprovements:
         _git(repo, "add", "oidc.go")
         _git(repo, "commit", "-q", "-m", "p2 impl")
 
-        # p2 gate takes ~1.35s vs p1 ~0.15s (>2x AND +1.2s >= 1.0s) -> gate_duration_regression warning!
-        code_c2, chk2 = sg(repo, ["check-phase", "p2"])
+        # p2 runs the same Gate: command taking ~1.35s vs p1 ~0.15s (>2x AND +1.2s >= 1.0s) -> gate_duration_regression warning!
+        code_c2, chk2 = sg(repo, ["check-phase", "p2"], env=dict(os.environ, TEST_GATE_SLEEP="1.35"))
         assert code_c2 == 0
         assert any(w.get("check") == "gate_duration_regression" for w in chk2["warnings"])
 
@@ -1994,3 +1995,104 @@ class TestFeedbackImprovements:
         assert "Defensive copy/lock/isolation code removed" in pkt_text
         assert "Exception — Ownership, Cloning, Caching, or Lock Relaxation" in pkt_text
         assert "Ban superficial non-mutation tests" in pkt_text
+
+    def test_scoped_duration_regression_ts_build_coverage_and_test_only_delta(self, repo: Path):
+        """Duration regression compares identical gates (incl. same-phase cycles); full-tree TS lint/build covers testless dirs; review-packet flags test-only fix deltas."""
+        _write_manifest(repo, {
+            "phases": [
+                {
+                    "id": "p1",
+                    "strict_gate_cmd": "python3 -c 'import time; time.sleep(0.15)'",
+                    "requirements": [{"id": "REQ-1", "summary": "Fast pkg"}],
+                },
+                {
+                    "id": "p2",
+                    "strict_gate_cmd": "python3 -c 'import os, time; time.sleep(float(os.environ.get(\"P2_SLEEP\", \"1.35\")))'",
+                    "requirements": [{"id": "REQ-2", "summary": "Different heavier pkg"}],
+                },
+            ]
+        })
+        assert sg(repo, ["init", "scope", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        (repo / "a.go").write_text("package a\nfunc A() {}\n")
+        _git(repo, "add", "a.go")
+        _git(repo, "commit", "-q", "-m", "p1")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        assert sg(repo, ["close-phase", "p1", "--skip-review"])[0] == 0
+
+        # p2 has a DIFFERENT strict_gate_cmd taking 1.35s vs p1's 0.15s -> MUST NOT warn!
+        assert sg(repo, ["start-phase", "p2"])[0] == 0
+        (repo / "b.go").write_text("package b\nfunc B() {}\n")
+        (repo / "b_test.go").write_text("package b\nfunc TestB() {}\n")
+        _git(repo, "add", "b.go", "b_test.go")
+        _git(repo, "commit", "-q", "-m", "p2 r1")
+        code_p2_r1, chk_p2_r1 = sg(repo, ["check-phase", "p2"], env=dict(os.environ, P2_SLEEP="0.2"))
+        assert code_p2_r1 == 0
+        assert not any(w.get("check") == "gate_duration_regression" for w in chk_p2_r1["warnings"])
+
+        # Reject review on test file only -> fix only b_test.go -> test_only_delta=True + same-phase duration regression fires!
+        _, pkt_r1 = sg(repo, ["review-packet", "p2"])
+        rev = repo / pkt_r1["expected_review_json"]
+        rev.write_text(json.dumps({
+            "phase_id": "p2",
+            "reviewed_sha": pkt_r1["reviewed_sha"],
+            "traceability": [{"req_id": "REQ-2", "status": "PASS", "evidence": "b.go:2"}],
+            "findings": [{
+                "id": "F1",
+                "severity": "high",
+                "category": "test",
+                "file": "b_test.go:2",
+                "issue": "TestB does not assert store rows",
+                "recommendation": "Assert 0 vs 1 rows in TestB",
+            }],
+            "summary": "Test assertion gap only.",
+        }))
+        assert sg(repo, ["accept-review", "p2", str(rev)])[0] == 1
+
+        (repo / "b_test.go").write_text("package b\nfunc TestB() { /* asserts rows */ }\n")
+        _git(repo, "add", "b_test.go")
+        _git(repo, "commit", "-q", "-m", "p2 r2 test-only fix")
+        code_p2_r2, chk_p2_r2 = sg(repo, ["check-phase", "p2"], env=dict(os.environ, P2_SLEEP="1.4"))
+        assert code_p2_r2 == 0
+        reg_warns = [w for w in chk_p2_r2["warnings"] if w.get("check") == "gate_duration_regression"]
+        assert len(reg_warns) == 1
+        assert reg_warns[0]["prev_phase"] == "p2"
+
+        code_pkt_r2, pkt_r2 = sg(repo, ["review-packet", "p2"])
+        assert code_pkt_r2 == 0
+        assert pkt_r2["test_only_delta"] is True
+        pkt_r2_text = (repo / pkt_r2["packet_file"]).read_text()
+        assert "Test-only fix cycle (`0` non-test files changed" in pkt_r2_text
+        assert "Skip loading full checklist catalogs" in pkt_r2_text
+
+        # Full-tree TS lint/build in uncovered_gate_packages: testless dirs covered, dir with unrun colocated test still warns
+        (repo / "ui" / "src" / "core").mkdir(parents=True)
+        (repo / "ui" / "src" / "views" / "detail").mkdir(parents=True)
+        (repo / "ui" / "src" / "views" / "workbench").mkdir(parents=True)
+        (repo / "ui" / "src" / "core" / "api.ts").write_text("export const x = 1;\n")
+        (repo / "ui" / "src" / "views" / "detail" / "Detail.tsx").write_text("export const D = () => null;\n")
+        (repo / "ui" / "src" / "views" / "workbench" / "WB.tsx").write_text("export const W = () => null;\n")
+        (repo / "ui" / "src" / "views" / "workbench" / "WB.test.tsx").write_text("test('w', () => {});\n")
+
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("sg_mod", str(SG_PY))
+        sg_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sg_mod)
+        changed_ts = [
+            "ui/src/core/api.ts",
+            "ui/src/views/detail/Detail.tsx",
+            "ui/src/views/workbench/WB.tsx",
+        ]
+        cmd_with_build = "cd ui && npm run lint && npm run build && npx vitest run src/views/workbench/WB.test.tsx"
+        assert sg_mod._detect_uncovered_gate_packages(cmd_with_build, changed_ts, root=repo) == []
+
+        # Without full-tree lint/build, testless dirs still warn
+        cmd_test_only = "cd ui && npx vitest run src/views/workbench/WB.test.tsx"
+        assert sg_mod._detect_uncovered_gate_packages(cmd_test_only, changed_ts, root=repo) == [
+            "ui/src/core",
+            "ui/src/views/detail",
+        ]
+
+        # Adding an unrun colocated test in ui/src/core MUST still warn even with npm run lint && npm run build!
+        (repo / "ui" / "src" / "core" / "api.test.ts").write_text("test('api', () => {});\n")
+        assert sg_mod._detect_uncovered_gate_packages(cmd_with_build, changed_ts, root=repo) == ["ui/src/core"]

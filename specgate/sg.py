@@ -1103,7 +1103,13 @@ def _detect_unscoped_full_suite_gate(strict_cmd: str) -> str | None:
     return None
 
 
-def _detect_uncovered_gate_packages(strict_cmd: str, changed_prod_files: list[str]) -> list[str]:
+def _detect_uncovered_gate_packages(
+    strict_cmd: str,
+    changed_prod_files: list[str],
+    *,
+    root: Path | None = None,
+    test_globs: list[str] | None = None,
+) -> list[str]:
     """Compare parent package dirs of changed source files against scoped test targets in strict_cmd."""
     changed_pkg_dirs = sorted({
         str(Path(f).parent)
@@ -1114,18 +1120,23 @@ def _detect_uncovered_gate_packages(strict_cmd: str, changed_prod_files: list[st
         return []
 
     covered_scopes: list[tuple[str, bool]] = []
+    full_check_scopes: list[str] = []
     saw_test_segment = False
     cur_cwd = ""
 
     for seg in _split_shell_segments(strict_cmd):
+        if seg.startswith("(") and seg.count("(") > seg.count(")"):
+            seg = seg[1:].lstrip()
+        if seg.endswith(")") and seg.count(")") > seg.count("("):
+            seg = seg[:-1].rstrip()
         toks = _tokenize_segment(seg)
         if not toks:
             continue
         if toks[0] == "cd" and len(toks) >= 2:
-            d = toks[1].strip("/").lstrip("./")
-            cur_cwd = f"{cur_cwd}/{d}".strip("/") if cur_cwd else d
+            raw_d = toks[1].strip("'\"")
+            joined = os.path.normpath(f"{cur_cwd}/{raw_d}" if cur_cwd else raw_d)
+            cur_cwd = "" if joined in (".", "..", "/") else joined.strip("/")
             continue
-
         seg_dir = cur_cwd
         idx = 0
         if toks[0] in ("pnpm", "npm", "yarn", "bun"):
@@ -1215,6 +1226,26 @@ def _detect_uncovered_gate_packages(strict_cmd: str, changed_prod_files: list[st
             if cleaned and cleaned[0] == "test":
                 runner_kind = "pm_test"
                 target_args = cleaned[1:]
+            elif len(cleaned) == 1 and cleaned[0] in ("build", "lint", "typecheck", "type-check", "check"):
+                full_check_scopes.append(seg_dir)
+        elif len(toks) >= 2 and toks[0] == "go" and toks[1] in ("build", "vet") and any(t in ("./...", "...") for t in toks[2:]):
+            full_check_scopes.append(seg_dir)
+        elif any(t in ("tsc", "vue-tsc") or t.endswith(("/tsc", "/vue-tsc")) for t in toks):
+            t_idx = next(i for i, t in enumerate(toks) if t in ("tsc", "vue-tsc") or t.endswith(("/tsc", "/vue-tsc")))
+            t_val_flags = {"-p", "--project", "--outDir", "--outFile", "--rootDir", "--target", "--module", "--jsx", "--lib"}
+            t_pos = []
+            skip_next = False
+            for t in toks[t_idx + 1:]:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if t in t_val_flags:
+                    skip_next = True
+                    continue
+                if not t.startswith("-"):
+                    t_pos.append(t)
+            if not t_pos:
+                full_check_scopes.append(seg_dir)
 
         if not runner_kind:
             continue
@@ -1254,6 +1285,18 @@ def _detect_uncovered_gate_packages(strict_cmd: str, changed_prod_files: list[st
     if not saw_test_segment or not covered_scopes:
         return []
 
+    def _has_colocated_tests(pkg_dir: str) -> bool:
+        if root is None:
+            return False
+        dpath = root / pkg_dir
+        if not dpath.is_dir():
+            return False
+        t_globs = test_globs if test_globs is not None else DEFAULT_TEST_GLOBS
+        return any(
+            child.is_file() and _is_test_file(f"{pkg_dir}/{child.name}", t_globs)
+            for child in dpath.iterdir()
+        )
+
     uncovered: list[str] = []
     for pkg_dir in changed_pkg_dirs:
         is_cov = any(
@@ -1262,6 +1305,13 @@ def _detect_uncovered_gate_packages(strict_cmd: str, changed_prod_files: list[st
             or sc_dir.startswith(pkg_dir + "/")
             for sc_dir, sc_rec in covered_scopes
         )
+        if not is_cov and full_check_scopes:
+            in_full_check = any(
+                sc == "" or pkg_dir == sc or pkg_dir.startswith(sc + "/")
+                for sc in full_check_scopes
+            )
+            if in_full_check and not _has_colocated_tests(pkg_dir):
+                is_cov = True
         if not is_cov:
             uncovered.append(pkg_dir)
     return uncovered
@@ -2028,16 +2078,34 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
         "duration_sec": strict_dur,
         "passed": r_strict.returncode == 0,
     }
-    if idx > 0 and r_strict.returncode == 0:
-        prev_id = manifest["phases"][idx - 1]["id"]
-        prev_ps = state["phases"].get(prev_id, {})
-        prev_dur = prev_ps.get("gate_duration_sec")
-        if prev_dur is None and isinstance(prev_ps.get("last_gate_summary"), dict):
-            prev_dur = prev_ps["last_gate_summary"].get("duration_sec")
-        if isinstance(prev_dur, (int, float)):
-            delta_sec = round(strict_dur - float(prev_dur), 1)
-            ratio = round(strict_dur / float(prev_dur), 2) if prev_dur > 0 else None
-            slowed_2x = prev_dur > 0 and strict_dur > float(prev_dur) * 2.0 and delta_sec >= 1.0
+    if r_strict.returncode == 0:
+        cur_cmd_norm = _norm_cmd(phase["strict_gate_cmd"])
+        ref_id: str | None = None
+        ref_dur: float | None = None
+        same_prev_dur = pstate.get("gate_duration_sec")
+        same_prev_sum = pstate.get("last_gate_summary")
+        same_prev_cmd = same_prev_sum.get("cmd") if isinstance(same_prev_sum, dict) else None
+        if isinstance(same_prev_dur, (int, float)) and (
+            same_prev_cmd is None or _norm_cmd(str(same_prev_cmd)) == _norm_cmd(strict_cmd)
+        ):
+            ref_id = args.phase_id
+            ref_dur = float(same_prev_dur)
+        if ref_dur is None and idx > 0:
+            for prev_phase in reversed(manifest["phases"][:idx]):
+                if _norm_cmd(str(prev_phase.get("strict_gate_cmd", ""))) != cur_cmd_norm:
+                    continue
+                prev_ps = state["phases"].get(prev_phase["id"], {})
+                pd = prev_ps.get("gate_duration_sec")
+                if pd is None and isinstance(prev_ps.get("last_gate_summary"), dict):
+                    pd = prev_ps["last_gate_summary"].get("duration_sec")
+                if isinstance(pd, (int, float)):
+                    ref_id = prev_phase["id"]
+                    ref_dur = float(pd)
+                    break
+        if ref_dur is not None and ref_id is not None:
+            delta_sec = round(strict_dur - ref_dur, 1)
+            ratio = round(strict_dur / ref_dur, 2) if ref_dur > 0 else None
+            slowed_2x = ref_dur > 0 and strict_dur > ref_dur * 2.0 and delta_sec >= 1.0
             slowed_15s = delta_sec > 15.0
             if slowed_2x or slowed_15s:
                 ratio_str = f", {ratio}x" if ratio is not None else ""
@@ -2045,12 +2113,12 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
                     "check": "gate_duration_regression",
                     "phase": args.phase_id,
                     "duration_sec": strict_dur,
-                    "prev_phase": prev_id,
-                    "prev_duration_sec": float(prev_dur),
+                    "prev_phase": ref_id,
+                    "prev_duration_sec": ref_dur,
                     "delta_sec": delta_sec,
                     "ratio": ratio,
                     "message": (
-                        f"Gate duration regressed from {prev_dur}s (`{prev_id}`) to {strict_dur}s (`{args.phase_id}`) "
+                        f"Gate duration regressed from {ref_dur}s (`{ref_id}`) to {strict_dur}s (`{args.phase_id}`) "
                         f"(+{delta_sec}s{ratio_str}). Check for leaked child processes, unclosed connections/timers, or test stalls."
                     ),
                 })
@@ -2242,7 +2310,7 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
             "message": f"Phase touched {len(changed_prod_files)} non-test files (recommended cap: {max_files}); reviewer should apply elevated scrutiny.",
         })
     # 7a-ii. Cross-package Gate: coverage drift check (warns or hard-fails when modified packages are absent from Gate:)
-    uncovered_pkgs = _detect_uncovered_gate_packages(strict_cmd, changed_prod_files)
+    uncovered_pkgs = _detect_uncovered_gate_packages(strict_cmd, changed_prod_files, root=root, test_globs=test_globs)
     strict_cov = bool(getattr(args, "strict_gate_coverage", False) or phase.get("strict_gate_coverage") or manifest.get("strict_gate_coverage"))
     checks["gate_package_coverage"] = {
         "uncovered_packages": uncovered_pkgs,
@@ -2588,6 +2656,7 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
             harness_block = "\n## Test Harness Constraints\n" + "\n".join(hlines) + "\n"
     delta_from_sha = ""
     delta_changed: list[str] = []
+    test_only_delta = False
     delta_block = ""
     prev_proc_sha = str(pstate.get("last_processed_review_sha", "") or "").strip()
     if prev_proc_sha and prev_proc_sha != head:
@@ -2666,9 +2735,18 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
                 dlines.append("- **Prior non-PASS requirements to re-verify:**")
                 for np in prior_non_pass:
                     dlines.append(f"  - `{np.get('req_id', '?')}` ({np.get('status', '?')}): {np.get('evidence', '')}")
-            dlines.append(
-                "- Focus deep inspection on the delta diff + interacting `counterpart_files` rather than re-auditing unchanged files from scratch; on unchanged lines outside the delta, raise new findings ONLY for `critical`/`high` correctness or security defects (do not churn on stylistic/medium opinions). Still trace EVERY phase requirement ID in `traceability`."
-            )
+            test_globs = manifest.get("test_globs", DEFAULT_TEST_GLOBS)
+            test_only_delta = bool(delta_changed) and all(_is_test_file(f, test_globs) for f in delta_changed)
+            if test_only_delta:
+                dlines.append(
+                    f"- **Test-only fix cycle (`0` non-test files changed since `{delta_from_sha[:10]}`):** "
+                    f"Production code was already audited at `{delta_from_sha[:10]}`. Skip loading full checklist catalogs and skip re-reading unchanged production files "
+                    f"(unless verifying an `--ack-untouched` rationale); inspect ONLY `git diff {delta_from_sha}..{head}` against the prior finding(s) above, carry forward passing traceability, and emit the JSON report."
+                )
+            else:
+                dlines.append(
+                    "- Focus deep inspection on the delta diff + interacting `counterpart_files` rather than re-auditing unchanged files from scratch; on unchanged lines outside the delta, raise new findings ONLY for `critical`/`high` correctness or security defects (do not churn on stylistic/medium opinions). Still trace EVERY phase requirement ID in `traceability`."
+                )
             delta_block = "\n## Fix-Cycle Delta Context\n" + "\n".join(dlines) + "\n"
     gate_block = ""
     gate_sum = pstate.get("last_gate_summary")
@@ -2789,6 +2867,7 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
     if delta_from_sha:
         pkt_out["delta_from_sha"] = delta_from_sha
         pkt_out["delta_changed_files"] = len(delta_changed)
+        pkt_out["test_only_delta"] = test_only_delta
     if stdout_clobbers_packet:
         pkt_out["stdout_redirect_guarded"] = True
         print(json.dumps(pkt_out, indent=2), file=sys.stderr)
