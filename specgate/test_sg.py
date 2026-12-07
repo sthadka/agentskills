@@ -2220,3 +2220,71 @@ class TestFeedbackImprovements:
         code_pkt2, pkt2 = sg(repo, ["review-packet", "p1"])
         assert code_pkt2 == 0
         assert pkt2["test_only_delta"] is True
+
+    def test_external_repo_finding_not_untouched_and_untouched_sibling_hits_surfaced(self, repo: Path, tmp_path: Path):
+        """Findings pointing outside repo root never trigger untouched_findings; fix-cycle review-packet surfaces untouched sibling_pattern matches without false-blocking guarded callsites."""
+        ext_dir = tmp_path / "ext-dep"
+        ext_dir.mkdir()
+        ext_file = ext_dir / "sync.go"
+        ext_file.write_text("package ext\nfunc Sync() {}\n")
+
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Guard sibling handlers"}],
+            }]
+        })
+        assert sg(repo, ["init", "extsib", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        (repo / "src").mkdir()
+        (repo / "src" / "a.ts").write_text("export function a() { return api.callA(); }\n")
+        (repo / "src" / "b.ts").write_text("export function b() { return api.callB(); }\n")
+        _git(repo, "add", "src/")
+        _git(repo, "commit", "-q", "-m", "initial")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        _, pkt1 = sg(repo, ["review-packet", "p1"])
+        rev = repo / pkt1["expected_review_json"]
+        rev.write_text(json.dumps({
+            "phase_id": "p1",
+            "reviewed_sha": pkt1["reviewed_sha"],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "src/a.ts:1"}],
+            "findings": [
+                {
+                    "id": "F1",
+                    "severity": "high",
+                    "category": "bug",
+                    "file": f"{ext_file}:2",
+                    "issue": "External dependency bug",
+                    "recommendation": "Fix in external repo",
+                },
+                {
+                    "id": "F2",
+                    "severity": "high",
+                    "category": "race",
+                    "file": "src/a.ts:1",
+                    "issue": "Missing guard on api.call*",
+                    "recommendation": "Guard all api.call* sites",
+                    "sibling_pattern": r"api\.call\w+\(",
+                    "scope_paths": ["src/"],
+                },
+            ],
+            "summary": "External + sibling race.",
+        }))
+        assert sg(repo, ["accept-review", "p1", str(rev)])[0] == 1
+
+        # Fix only src/a.ts (keeping guarded api.callA()) and leave src/b.ts untouched:
+        # - F1 (outside repo) MUST NOT block as untouched_findings
+        # - F2's guarded callsite in src/a.ts MUST NOT false-block
+        # - src/b.ts MUST be surfaced under untouched_sibling_hits in packet!
+        (repo / "src" / "a.ts").write_text("export function a(ok: boolean) { return ok && api.callA(); }\n")
+        _git(repo, "add", "src/a.ts")
+        _git(repo, "commit", "-q", "-m", "guard a only")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        code_pkt2, pkt2 = sg(repo, ["review-packet", "p1"])
+        assert code_pkt2 == 0
+        assert pkt2["untouched_sibling_hits"][0]["finding_id"] == "F2"
+        assert pkt2["untouched_sibling_hits"][0]["untouched_files"] == ["src/b.ts"]
+        pkt2_text = (repo / pkt2["packet_file"]).read_text()
+        assert "Untouched sibling-sweep matches still present outside this delta" in pkt2_text
+        assert "src/b.ts" in pkt2_text

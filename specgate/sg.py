@@ -2644,6 +2644,8 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
                         "file": fnd.get("file", ""),
                         "issue": str(fnd.get("issue", ""))[:160],
                         "recommendation": str(fnd.get("recommendation", ""))[:160],
+                        "sibling_pattern": str(fnd.get("sibling_pattern", "") or ""),
+                        "scope_paths": list(fnd.get("scope_paths") or []) if isinstance(fnd.get("scope_paths"), list) else [],
                     }
                     for fnd in prev_findings
                     if isinstance(fnd, dict) and str(fnd.get("severity", "")).lower() in ("critical", "high", "medium")
@@ -2750,6 +2752,7 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
     delta_from_sha = ""
     delta_changed: list[str] = []
     test_only_delta = False
+    untouched_sibling_hits: list[dict[str, Any]] = []
     delta_block = ""
     prev_proc_sha = str(pstate.get("last_processed_review_sha", "") or "").strip()
     if prev_proc_sha and prev_proc_sha != head:
@@ -2793,19 +2796,31 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
                             return True
                 return False
 
+            root_res = root.resolve()
+
+            def _in_repo_and_exists(fpath: str) -> bool:
+                if not fpath:
+                    return False
+                p = (root / fpath).resolve()
+                try:
+                    p.relative_to(root_res)
+                except ValueError:
+                    return False
+                return p.exists()
+
             untouched_blocking: list[dict[str, Any]] = []
             crit_high = [pf for pf in prior_findings if pf.get("severity") in ("critical", "high")]
             for pf in crit_high:
                 fpath = _finding_file_path(pf.get("file", ""))
                 fid = str(pf.get("id", "?"))
-                if fpath and (root / fpath).exists() and not _finding_touched_in_delta(pf, fpath) and fid not in ack_map:
+                if _in_repo_and_exists(fpath) and not _finding_touched_in_delta(pf, fpath) and fid not in ack_map:
                     untouched_blocking.append(pf)
             if not crit_high and not pstate.get("review_pass", False):
                 meds = [pf for pf in prior_findings if pf.get("severity") == "medium"]
                 untouched_meds = [
                     pf for pf in meds
                     if (fpath := _finding_file_path(pf.get("file", "")))
-                    and (root / fpath).exists()
+                    and _in_repo_and_exists(fpath)
                     and not _finding_touched_in_delta(pf, fpath)
                     and str(pf.get("id", "?")) not in ack_map
                 ]
@@ -2822,6 +2837,25 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
                     delta_changed_files=delta_changed,
                 )
 
+            sweep_candidates = [
+                pf for pf in crit_high
+                if str(pf.get("sibling_pattern", "") or "").strip()
+            ]
+            if sweep_candidates:
+                for sw in _run_sibling_sweep(root, sweep_candidates, test_globs):
+                    un_matches = [
+                        m for m in sw.get("matches", [])
+                        if (mf := _finding_file_path(str(m.get("location", ""))))
+                        and mf not in delta_changed_set
+                    ]
+                    if un_matches:
+                        untouched_sibling_hits.append({
+                            "finding_id": sw.get("finding_id", "?"),
+                            "pattern": sw.get("pattern", ""),
+                            "untouched_files": sorted({_finding_file_path(str(m.get("location", ""))) for m in un_matches}),
+                            "matches": un_matches[:5],
+                        })
+
             dlines = [
                 f"A prior review already audited `{start_sha[:10]}..{delta_from_sha[:10]}`.",
                 f"- **Primary delta diff to audit deeply:** `git diff {delta_from_sha}..{head}`",
@@ -2836,6 +2870,12 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
                 for pf in prior_findings:
                     dlines.append(
                         f"  - `{pf.get('id', '?')}` [{pf.get('severity', '?')}] `{pf.get('file', '')}` — {pf.get('issue', '')}"
+                    )
+            if untouched_sibling_hits:
+                dlines.append("- **Untouched sibling-sweep matches still present outside this delta (verify no partial fix):**")
+                for us in untouched_sibling_hits:
+                    dlines.append(
+                        f"  - `{us['finding_id']}` (`{us['pattern']}`): untouched file(s) {us['untouched_files'][:5]}"
                     )
             if ack_map:
                 dlines.append("- **Implementer rationales for untouched finding files (verify!):**")
@@ -2903,7 +2943,7 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
 3. **Read-only:** Do not edit repository source files. Write ONLY the JSON report to `{os.path.relpath(review_out_path, root)}` (if your agent lacks a `write` tool, emit it via `python3` `json.dumps` — e.g. `python3 -c 'import json, pathlib; report = ...; pathlib.Path("{os.path.relpath(review_out_path, root)}").write_text(json.dumps(report, indent=2) + "\\n")'` — rather than raw shell heredocs so regex escapes stay valid JSON).
 4. **Seam, test-realism & test-economy audit (`T3`–`T4`, `T10`–`T11`):**
    - For every declared counterpart seam and negative boundary below, inspect the actual test assertions.
-   - If a test mocks away one side of a seam, uses static/SSR markup where interactive DOM/async behavior changed, or omits a declared negative boundary, file a finding.
+   - If a test mocks away one side of a seam, uses static/SSR markup where interactive DOM/async behavior changed, asserts exported constant arrays without mounting/exercising the real surface, or omits a declared negative boundary, file a finding.
    - For changed exported contracts/components with optional parameters or props, verify 1-hop callers wire them, child wrappers react to prop updates, and tests cover the omitted/default path — not just populated fixtures.
    - **Ban superficial non-mutation tests:** If the diff claims immutability/isolation via shallow copy or copy-elision, file a `high` or `medium` finding when tests only check top-level `len(...)` / `nil` after a read-only call. Require nested pointer/map non-aliasing checks (`NotSame` / identity assertions) or post-call in-place mutation of nested slices/structs/maps on shared/cached instances under `-race`.
    - Flag disproportionate test bloat (`T10` — hundreds of lines of bespoke harnesses or repetitive test boilerplate for a small/one-line change when rows in an existing table/parameterized test or shared fixture suffice) and tautological assertions (`T11` — asserting mock call wiring, grepping source text, or duplicating implementation formulas).
@@ -2979,6 +3019,8 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
         pkt_out["delta_from_sha"] = delta_from_sha
         pkt_out["delta_changed_files"] = len(delta_changed)
         pkt_out["test_only_delta"] = test_only_delta
+        if untouched_sibling_hits:
+            pkt_out["untouched_sibling_hits"] = untouched_sibling_hits
     if stdout_clobbers_packet:
         pkt_out["stdout_redirect_guarded"] = True
         print(json.dumps(pkt_out, indent=2), file=sys.stderr)
@@ -3152,6 +3194,8 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
             "file": fnd.get("file", ""),
             "issue": str(fnd.get("issue", ""))[:160],
             "recommendation": str(fnd.get("recommendation", ""))[:160],
+            "sibling_pattern": str(fnd.get("sibling_pattern", "") or ""),
+            "scope_paths": list(fnd.get("scope_paths") or []) if isinstance(fnd.get("scope_paths"), list) else [],
         }
         for fnd in findings
         if str(fnd.get("severity", "")).lower() in ("critical", "high", "medium")
