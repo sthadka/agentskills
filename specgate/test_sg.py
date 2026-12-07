@@ -2435,3 +2435,65 @@ class TestFeedbackImprovements:
             ["ui/src/core/flags.ts", "ui/src/views/V.tsx"],
             root=repo,
         ) == []
+
+    def test_project_checks_test_files_env_gitignored_untouched_and_delta_hoisted(self, repo: Path):
+        """check-phase exports SPECGATE_CHANGED_TEST_FILES/ALL; gitignored finding paths don't block untouched_findings; Fix-Cycle Delta Context is hoisted above Methodology."""
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Env and delta checks"}],
+            }]
+        })
+        assert sg(repo, ["init", "envdelta", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        (repo / "src").mkdir()
+        (repo / "src" / "a.ts").write_text("export const a = 1;\n")
+        (repo / "src" / "a.test.ts").write_text("test('a', () => {});\n")
+        _git(repo, "add", "src/")
+        _git(repo, "commit", "-q", "-m", "p1 initial")
+
+        checks_dir = repo / ".specgate" / "checks"
+        checks_dir.mkdir(parents=True)
+        chk_script = checks_dir / "10-check-env.py"
+        chk_script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib\n"
+            "prod = pathlib.Path(os.environ['SPECGATE_CHANGED_FILES']).read_text().splitlines()\n"
+            "tests = pathlib.Path(os.environ['SPECGATE_CHANGED_TEST_FILES']).read_text().splitlines()\n"
+            "all_f = pathlib.Path(os.environ['SPECGATE_ALL_CHANGED_FILES']).read_text().splitlines()\n"
+            "assert 'src/a.ts' in prod and 'src/a.test.ts' not in prod, prod\n"
+            "assert 'src/a.test.ts' in tests, tests\n"
+            "assert 'src/a.ts' in all_f and 'src/a.test.ts' in all_f, all_f\n"
+        )
+        chk_script.chmod(0o755)
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+
+        _, pkt1 = sg(repo, ["review-packet", "p1"])
+        rev = repo / pkt1["expected_review_json"]
+        rev.write_text(json.dumps({
+            "phase_id": "p1",
+            "reviewed_sha": pkt1["reviewed_sha"],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "src/a.ts:1"}],
+            "findings": [{
+                "id": "F1",
+                "severity": "high",
+                "category": "bug",
+                "file": ".specgate/sg.py:1",
+                "issue": "Gitignored local tool file",
+                "recommendation": "Fix local tool",
+            }],
+            "summary": "Gitignored file finding.",
+        }))
+        assert sg(repo, ["accept-review", "p1", str(rev)])[0] == 1
+
+        (repo / "src" / "a.ts").write_text("export const a = 2;\n")
+        _git(repo, "add", "src/a.ts")
+        _git(repo, "commit", "-q", "-m", "p1 r2")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        # .specgate/sg.py is gitignored -> MUST NOT fail as untouched_findings; Fix-Cycle Delta Context hoisted before Methodology!
+        code_pkt2, pkt2 = sg(repo, ["review-packet", "p1"])
+        assert code_pkt2 == 0
+        pkt2_text = (repo / pkt2["packet_file"]).read_text()
+        assert pkt2_text.index("## Fix-Cycle Delta Context") < pkt2_text.index("## Methodology")
+        assert "Delta-only scope (Round 2+)" in pkt2_text

@@ -73,7 +73,7 @@ flowchart TD
    python3 <skill-dir>/sg.py check-gate --all
    # Or single phase: python3 <skill-dir>/sg.py check-gate <phase-id>
    ```
-7. **Project-specific checks (optional, stack-tailored):** For stack-specific silent-failure hazards not enforced by the repo's own linter (e.g., framework ErrorBoundary fallbacks in test logs, embed-dir symlink traps, schema/route invariants), place small executable scripts (`chmod +x`) in `.specgate/checks/` (local/untracked) or a committed `Checks-Dir:` declared in `plan.md`. `check-phase` runs them automatically with `SPECGATE_PHASE_ID`, `SPECGATE_START_SHA`, `SPECGATE_HEAD_SHA`, `SPECGATE_GATE_EXIT_CODE`, `SPECGATE_GATE_LOG`, and `SPECGATE_CHANGED_FILES` (`exit 0` = pass, `exit 2` = warning forwarded into `review-packet`, any other non-zero = hard-fail). Add new checks here whenever a postmortem reveals a mechanically detectable bug class.
+7. **Project-specific checks (optional, stack-tailored):** For stack-specific silent-failure hazards not enforced by the repo's own linter (e.g., framework ErrorBoundary fallbacks in test logs, embed-dir symlink traps, schema/route invariants), place small executable scripts (`chmod +x`) in `.specgate/checks/` (local/untracked) or a committed `Checks-Dir:` declared in `plan.md`. `check-phase` runs them automatically with `SPECGATE_PHASE_ID`, `SPECGATE_START_SHA`, `SPECGATE_HEAD_SHA`, `SPECGATE_GATE_EXIT_CODE`, `SPECGATE_GATE_LOG`, `SPECGATE_CHANGED_FILES` (non-test), `SPECGATE_CHANGED_TEST_FILES`, and `SPECGATE_ALL_CHANGED_FILES` (`exit 0` = pass, `exit 2` = warning forwarded into `review-packet`, any other non-zero = hard-fail). Add new checks here whenever a postmortem reveals a mechanically detectable bug class.
 ### Step 1: Initialize & Start Phase
 ```bash
 python3 <skill-dir>/sg.py init <plan-name> \
@@ -122,7 +122,7 @@ Spawn a **fresh, read-only reviewer subagent** with zero implementation history,
 
 | Harness | How to spawn fresh read-only reviewer |
 |---|---|
-| **omp** | `task` tool with `agent: "reviewer"`, narrow `solutionSpace` (e.g. `"targeted N-file phase diff audit"` so small diffs stay ~1–2 min), task = `"Read <packet_file>, apply skill://reviewer in targeted phase-diff mode, and write the JSON report to <expected_review_json> via python3 json.dumps (do not re-run the full mechanical gate suite already green at HEAD)."` |
+| **omp** | `task` tool with `agent: "reviewer"`, narrow `solutionSpace` (e.g. `"targeted N-file phase diff audit"` on Round 1 or `"verify N-file delta for F1-F2"` on Round 2+ so small diffs stay ~1–2 min; if a small-delta reviewer stalls >5m, kill and re-spawn with narrower scope), task = `"Read <packet_file>, apply skill://reviewer in targeted phase-diff mode, and write the JSON report to <expected_review_json> via python3 json.dumps (do not re-run the full mechanical gate suite already green at HEAD)."` |
 | **Claude Code** | `Agent` tool (fresh context, read-only on source), task = same instruction |
 
 ### Step 5: Enforce Review Gate & Class-Wide Sibling Sweep

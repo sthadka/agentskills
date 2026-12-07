@@ -2545,6 +2545,10 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
             gate_log_tmp.write_text(gate_combined)
             changed_tmp = tmp_p / "changed-files.txt"
             changed_tmp.write_text("\n".join(changed_prod_files) + ("\n" if changed_prod_files else ""))
+            changed_tests_tmp = tmp_p / "changed-test-files.txt"
+            changed_tests_tmp.write_text("\n".join(changed_test_files) + ("\n" if changed_test_files else ""))
+            changed_all_tmp = tmp_p / "changed-all-files.txt"
+            changed_all_tmp.write_text("\n".join(changed_files) + ("\n" if changed_files else ""))
             check_env = dict(os.environ)
             check_env.update({
                 "SPECGATE_PHASE_ID": args.phase_id,
@@ -2553,6 +2557,8 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
                 "SPECGATE_GATE_EXIT_CODE": str(r_strict.returncode),
                 "SPECGATE_GATE_LOG": str(gate_log_tmp),
                 "SPECGATE_CHANGED_FILES": str(changed_tmp),
+                "SPECGATE_CHANGED_TEST_FILES": str(changed_tests_tmp),
+                "SPECGATE_ALL_CHANGED_FILES": str(changed_all_tmp),
             })
             for script in project_scripts:
                 rel_script = script.relative_to(root_res).as_posix()
@@ -2894,11 +2900,15 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
                     return False
                 p = (root / fpath).resolve()
                 try:
-                    p.relative_to(root_res)
+                    rel = p.relative_to(root_res).as_posix()
                 except ValueError:
                     return False
-                return p.exists()
-
+                if not p.exists():
+                    return False
+                r_ign = subprocess.run(["git", "check-ignore", "-q", "--", rel], cwd=root, capture_output=True)
+                if r_ign.returncode == 0:
+                    return False
+                return True
             untouched_blocking: list[dict[str, Any]] = []
             crit_high = [pf for pf in prior_findings if pf.get("severity") in ("critical", "high")]
             for pf in crit_high:
@@ -2994,7 +3004,8 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
                 )
             else:
                 dlines.append(
-                    "- Focus deep inspection on the delta diff + interacting `counterpart_files` rather than re-auditing unchanged files from scratch; on unchanged lines outside the delta, raise new findings ONLY for `critical`/`high` correctness or security defects (do not churn on stylistic/medium opinions). Still trace EVERY phase requirement ID in `traceability`."
+                    "- **Delta-only scope (Round 2+):** Skip reloading full checklist catalogs and skip repo-wide greps (unless `isolation_relaxation` fired). Focus deep inspection ONLY on `git diff "
+                    f"{delta_from_sha}..{head}` + directly interacting `counterpart_files`; on unchanged lines outside the delta, raise new findings ONLY for `critical`/`high` correctness or security defects. Still trace EVERY phase requirement ID in `traceability`."
                 )
             delta_block = "\n## Fix-Cycle Delta Context\n" + "\n".join(dlines) + "\n"
     gate_block = ""
@@ -3003,8 +3014,8 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
         gate_block = (
             "\n## Verified Mechanical Gate (at HEAD)\n"
             f"- Mechanical gate already passed (`exit_code: 0`, {gate_sum.get('duration_sec', 0)}s) at `{head}`: `{gate_sum['cmd']}`\n"
-            "- **Do NOT re-run the full gate suite** (`go vet`, `go test ./...`, `tsc`, `eslint`, `vitest`, `pytest`) unless executing a new targeted reproducer.\n"
-            "- If you run dynamic/race checks, scope them strictly to `<changed tests>` + direct sibling tests "
+            "- **Do NOT re-run the full gate suite or `live_smoke_cmd`** (`go vet`, `go test ./...`, `tsc`, `eslint`, `vitest`, `pytest`) unless executing a new targeted reproducer.\n"
+            "- If you run dynamic/race checks, wrap them in a short timeout (e.g. `timeout 30s`) and scope strictly to `<changed tests>` + direct sibling tests "
             "(e.g. `go test -race -run '<ChangedOrSiblingTests>' ./pkg`, `pytest <changed_test.py> -k '<filter>'`, `vitest run <changed.test.ts>`).\n"
         )
     carry_forward = _collect_carry_forward_invariants(state, manifest, idx, limit=5)
@@ -3027,9 +3038,9 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
     prompt = f"""# Targeted Fresh-Context Adversarial Review — Phase `{args.phase_id}`
 
 You are an **independent, read-only adversarial code reviewer** with ZERO prior implementation context. Assume the phase implementation has spec gaps, seam bugs, or missing negative tests until proven otherwise by code and tests.
-
+{delta_block}
 ## Methodology (Compose with the `reviewer` Skill)
-1. **Load the `reviewer` skill (`skill://reviewer` / `reviewer/SKILL.md` + `reviewer/CHECKLIST-CATALOG.md`)** and select ONLY the checklist modules matching the tech stack touched by this phase's diff (Universal `C, S, U, E, T, A, P, D` + relevant Language/Framework/Infra modules).
+1. **Load the `reviewer` skill (`skill://reviewer` / `reviewer/SKILL.md` + `reviewer/CHECKLIST-CATALOG.md`)** on Round 1 (skip reloading full catalogs on Round 2+ delta cycles above) and select ONLY the checklist modules matching the tech stack touched by this phase's diff (Universal `C, S, U, E, T, A, P, D` + relevant Language/Framework/Infra modules).
 2. **Targeted scope (do NOT audit unrelated untouched code):**
    - Working directory: `{root}` (run all `git` and read commands here)
    - Diff range: `git diff {start_sha}..{head}`
@@ -3053,9 +3064,9 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
 6. **Concrete findings & class-wide sibling sweep:**
    - Write each `issue` with exact `file:line`, observed behavior, and required behavior.
    - Write each `recommendation` as short active-voice imperatives naming exact symbols and any counterpart file that must stay aligned; add a `Do not ...` guardrail if a naive fix risks a regression.
-   - Include `sibling_pattern` and `scope_paths` on every non-unique finding so `sg.py accept-review` sweeps all sibling sites in the module. Target the specific anti-pattern, symbol, or component callsite (e.g. `<DataTable\\b` or `parseAuthHeader\\(`) — NEVER generic language/framework keywords (`useCallback\\(`, `useEffect\\(`, `if `, `return `).
+   - Include `sibling_pattern` and `scope_paths` on every non-unique finding so `sg.py accept-review` sweeps all sibling sites in the module. Target ONLY the buggy anti-pattern (not a bare symbol/constant name or boilerplate declaration like `const errors = []` that remains valid after fixing) — NEVER generic language/framework keywords (`useCallback\\(`, `useEffect\\(`, `if `, `return `).
 7. **Objective pass gate (no float score gating):** Phase passes ONLY if `critical == 0`, `high == 0`, `medium <= {thresholds['max_medium']}`, `untraced == 0`, and `100%` of phase requirements are `PASS` in `traceability`. Optional `score` is telemetry only.
-{delta_block}{gate_block}{carry_block}{warn_block}{harness_block}{shared_wt_block}
+{gate_block}{carry_block}{warn_block}{harness_block}{shared_wt_block}
 ## Phase Requirements to Trace (EVERY ID must appear in `traceability`)
 {chr(10).join(req_lines)}
 
