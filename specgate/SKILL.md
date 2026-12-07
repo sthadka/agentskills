@@ -142,6 +142,7 @@ python3 .specgate/sg.py close-phase <phase-id> --verify-polish
 python3 .specgate/sg.py status --markdown
 python3 .specgate/sg.py deferred --markdown
 ```
+- **Diagnostic mode (optional):** Pass `--diag` to `sg.py init` (or set `SPECGATE_DIAG=1`) to passively log gate transitions to `.specgate/<plan>/events.jsonl`. Record qualitative friction with `sg.py note "<msg>" --scope generic|repo` only when real misses occur, and run `sg.py retro --markdown` at plan close to separate generic `specgate` improvements from local `.specgate/checks/` candidates.
 `close-phase` enforces `checked_sha == reviewed_sha == HEAD` and no uncommitted changes to phase or unacknowledged files, marks the phase `closed`, unlocks `next_phase`, and surfaces the **Accepted Medium/Low Follow-Up Ledger** (`accepted_followups` per phase, plus `deferred_followup_ledger` across the plan when the final phase closes). When a phase already passed review (`0` Critical/High) at `prev_sha`, `close-phase <phase-id> --verify-polish` (alias `--amend-close`) verifies a small (`<= 3` files) Medium/Low polish commit via `check-phase` + `sibling_sweep` and updates `end_sha` without a full second LLM review round. Use `sg.py status --markdown` or `sg.py deferred [--markdown]` at handoff to review remaining polish items without grepping JSON files.
 
 ### Shared Worktree Resilience (Unrelated Dirty Files)

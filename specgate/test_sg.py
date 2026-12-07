@@ -2288,3 +2288,69 @@ class TestFeedbackImprovements:
         pkt2_text = (repo / pkt2["packet_file"]).read_text()
         assert "Untouched sibling-sweep matches still present outside this delta" in pkt2_text
         assert "src/b.ts" in pkt2_text
+
+    def test_diagnostic_mode_events_note_and_retro_buckets(self, repo: Path):
+        """init --diag passively logs gate events to events.jsonl; note + retro separate Generic Skill vs Local Repo signals."""
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Diag flow"}],
+            }]
+        })
+        assert sg(repo, ["init", "diagplan", "--manifest", ".specgate/contracts.json", "--diag"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        (repo / "a.go").write_text("package a\nfunc A() {}\n")
+        _git(repo, "add", "a.go")
+        _git(repo, "commit", "-q", "-m", "p1")
+
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        _, pkt = sg(repo, ["review-packet", "p1"])
+        rev = repo / pkt["expected_review_json"]
+        rev.write_text(json.dumps({
+            "phase_id": "p1",
+            "reviewed_sha": pkt["reviewed_sha"],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "a.go:2"}],
+            "findings": [{
+                "id": "F1",
+                "severity": "high",
+                "category": "race",
+                "file": "a.go:2",
+                "issue": "Race condition",
+                "recommendation": "Add mutex",
+            }],
+            "summary": "Race.",
+        }))
+        assert sg(repo, ["accept-review", "p1", str(rev)])[0] == 1
+        assert sg(repo, ["note", "Reviewer missed manual-only UI flaw", "--scope", "repo", "--phase", "p1"])[0] == 0
+        assert sg(repo, ["note", "Consider faster test-only cycle", "--scope", "generic", "--phase", "p1"])[0] == 0
+
+        (repo / "a.go").write_text("package a\nfunc A() { /* locked */ }\n")
+        _git(repo, "add", "a.go")
+        _git(repo, "commit", "-q", "-m", "fix race")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        _, pkt2 = sg(repo, ["review-packet", "p1"])
+        rev.write_text(json.dumps({
+            "phase_id": "p1",
+            "reviewed_sha": pkt2["reviewed_sha"],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "a.go:2"}],
+            "findings": [],
+            "summary": "Clean.",
+        }))
+        assert sg(repo, ["accept-review", "p1", str(rev)])[0] == 0
+        code_cl, cl = sg(repo, ["close-phase", "p1"])
+        assert code_cl == 0
+        assert "retro --plan diagplan --markdown" in cl["diag_retro_cmd"]
+
+        code_r, retro = sg(repo, ["retro"])
+        assert code_r == 0
+        assert retro["diag_enabled"] is True
+        assert retro["event_count"] >= 7
+        assert retro["generic_skill_signals"]["notes"][0]["message"] == "Consider faster test-only cycle"
+        assert retro["local_repo_signals"]["notes"][0]["message"] == "Reviewer missed manual-only UI flaw"
+        assert retro["local_repo_signals"]["recurring_finding_categories"] == {"race": 1}
+
+        r_md = subprocess.run(["python3", str(SG_PY), "retro", "--markdown"], cwd=repo, capture_output=True, text=True)
+        assert r_md.returncode == 0
+        assert "### Generic Skill Signals" in r_md.stdout
+        assert "### Local Repo Signals" in r_md.stdout

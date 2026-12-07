@@ -1753,6 +1753,7 @@ def cmd_init(args: argparse.Namespace) -> None:
             if dst_styles.exists():
                 shutil.rmtree(dst_styles)
             shutil.copytree(src_styles, dst_styles)
+
     init_ignore_dirty: list[str] = []
     for pat in getattr(args, "ignore_dirty", None) or []:
         err = _validate_ignore_dirty_pattern(pat)
@@ -1791,6 +1792,7 @@ def cmd_init(args: argparse.Namespace) -> None:
         "base_sha": base_sha,
         "baseline_dirty": baseline_dirty,
         "ignored_dirty_globs": init_ignore_dirty,
+        "diag": bool(getattr(args, "diag", False)),
         "created_at": _now(),
         "thresholds": {
             "max_medium": args.max_medium,
@@ -2545,6 +2547,17 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
     if pstate.get("reviewed_sha") and pstate["reviewed_sha"] != head:
         pstate["review_pass"] = False
     _save_state(state, state_path)
+    _append_diag_event(
+        state_path,
+        state,
+        "check-phase",
+        phase=args.phase_id,
+        ok=passed,
+        failures=[f"{f.get('check')}:{f.get('script')}" if f.get("check") == "project_check" else str(f.get("check", "")) for f in failures],
+        warnings=[f"{w.get('check')}:{w.get('script')}" if w.get("check") == "project_check" else str(w.get("check", "")) for w in warnings],
+        duration_sec=strict_dur,
+        changed_non_test_files=len(changed_prod_files),
+    )
 
     _out(
         {
@@ -2753,6 +2766,7 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
     delta_changed: list[str] = []
     test_only_delta = False
     untouched_sibling_hits: list[dict[str, Any]] = []
+    ack_map: dict[str, str] = {}
     delta_block = ""
     prev_proc_sha = str(pstate.get("last_processed_review_sha", "") or "").strip()
     if prev_proc_sha and prev_proc_sha != head:
@@ -2827,6 +2841,14 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
                 if len(untouched_meds) > int(thresholds.get("max_medium", 2)):
                     untouched_blocking.extend(untouched_meds)
             if untouched_blocking:
+                _append_diag_event(
+                    state_path,
+                    state,
+                    "review-packet",
+                    phase=args.phase_id,
+                    blocked="untouched_findings",
+                    untouched_ids=[str(u.get("id", "?")) for u in untouched_blocking],
+                )
                 _fail(
                     "Prior blocking finding file(s) were NOT modified in this fix cycle. "
                     "Fix ALL blocking findings in one pass before spawning the next reviewer "
@@ -3021,6 +3043,16 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
         pkt_out["test_only_delta"] = test_only_delta
         if untouched_sibling_hits:
             pkt_out["untouched_sibling_hits"] = untouched_sibling_hits
+    _append_diag_event(
+        state_path,
+        state,
+        "review-packet",
+        phase=args.phase_id,
+        delta=bool(delta_from_sha),
+        test_only_delta=test_only_delta,
+        ack_untouched=ack_map if delta_from_sha and ack_map else {},
+        untouched_sibling_hits=len(untouched_sibling_hits),
+    )
     if stdout_clobbers_packet:
         pkt_out["stdout_redirect_guarded"] = True
         print(json.dumps(pkt_out, indent=2), file=sys.stderr)
@@ -3240,6 +3272,23 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
         sweep_rel = os.path.relpath(sweep_path, root)
 
     _save_state(state, state_path)
+    cat_counts: dict[str, int] = {}
+    for fnd in findings:
+        if str(fnd.get("severity", "")).lower() in ("critical", "high", "medium"):
+            c = str(fnd.get("category", "") or "other").lower()
+            cat_counts[c] = cat_counts.get(c, 0) + 1
+    _append_diag_event(
+        state_path,
+        state,
+        "accept-review",
+        phase=args.phase_id,
+        ok=accepted,
+        fix_cycles=pstate["fix_cycles"],
+        severity_counts=sev_counts,
+        categories=cat_counts,
+        repeat_files=repeat_files,
+        non_pass_count=len(non_pass_reqs),
+    )
 
     payload: dict[str, Any] = {
         "ok": accepted,
@@ -3545,6 +3594,15 @@ def cmd_close_phase(args: argparse.Namespace) -> None:
     if dirty_info["ignored"]:
         pstate["closed_with_ignored_dirty"] = dirty_info["ignored"]
     _save_state(state, state_path)
+    _append_diag_event(
+        state_path,
+        state,
+        "close-phase",
+        phase=args.phase_id,
+        verify_polish=bool(verify_polish and polish_files),
+        fix_cycles=int(pstate.get("fix_cycles", 0)),
+        accepted_followups=len(_get_phase_followups(args.phase_id, pstate)),
+    )
 
     next_phase = manifest["phases"][idx + 1]["id"] if idx + 1 < len(manifest["phases"]) else None
     all_closed = next_phase is None
@@ -3576,6 +3634,8 @@ def cmd_close_phase(args: argparse.Namespace) -> None:
         close_out["polish_sibling_sweep"] = polish_sweep
     if all_closed:
         close_out["deferred_followup_ledger"] = plan_followups
+        if _diag_enabled(state):
+            close_out["diag_retro_cmd"] = f"python3 .specgate/sg.py retro --plan {state['plan_name']} --markdown"
     close_out.update({
         "ignored_dirty_files": dirty_info["ignored"],
         "next_phase": next_phase,
@@ -3695,6 +3755,185 @@ def cmd_deferred(args: argparse.Namespace) -> None:
         "items": items,
     })
 
+
+def _diag_enabled(state: dict[str, Any]) -> bool:
+    return bool(state.get("diag")) or os.environ.get("SPECGATE_DIAG", "").strip().lower() in ("1", "true", "yes")
+
+
+def _append_diag_event(state_path: Path, state: dict[str, Any], event: str, phase: str = "", force: bool = False, **fields: Any) -> None:
+    if not force and not _diag_enabled(state):
+        return
+    rec: dict[str, Any] = {"ts": _now(), "event": event}
+    if phase:
+        rec["phase"] = phase
+    rec.update(fields)
+    ev_path = state_path.parent / "events.jsonl"
+    with ev_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+
+def cmd_note(args: argparse.Namespace) -> None:
+    root = _repo_root()
+    state, state_path = _load_state(root, _resolve_plan_name(args))
+    msg = str(args.message or "").strip()
+    if not msg:
+        _fail("Note message must be non-empty.", exit_code=2)
+    _append_diag_event(
+        state_path,
+        state,
+        "note",
+        phase=str(getattr(args, "phase", "") or "").strip(),
+        force=True,
+        scope=args.scope,
+        message=msg[:400],
+    )
+    _out({
+        "ok": True,
+        "plan_name": state["plan_name"],
+        "scope": args.scope,
+        "phase": str(getattr(args, "phase", "") or "").strip(),
+        "message": msg[:400],
+    })
+
+
+def cmd_retro(args: argparse.Namespace) -> None:
+    root = _repo_root()
+    state, state_path = _load_state(root, _resolve_plan_name(args))
+    ev_path = state_path.parent / "events.jsonl"
+    events: list[dict[str, Any]] = []
+    if ev_path.is_file():
+        for line in ev_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    events.append(obj)
+            except json.JSONDecodeError:
+                continue
+
+    untouched_blocks: list[dict[str, Any]] = []
+    ack_overrides: list[dict[str, Any]] = []
+    test_only_deltas = 0
+    high_churn_phases: dict[str, dict[str, Any]] = {}
+    heuristic_warn_counts: dict[str, int] = {}
+    project_check_warns: dict[str, int] = {}
+    project_check_fails: dict[str, int] = {}
+    gate_fail_counts: dict[str, int] = {}
+    cat_counts: dict[str, int] = {}
+    repeat_files: set[str] = set()
+    generic_notes: list[dict[str, Any]] = []
+    repo_notes: list[dict[str, Any]] = []
+
+    for ev in events:
+        kind = ev.get("event", "")
+        ph = str(ev.get("phase", ""))
+        if kind == "check-phase":
+            for f in ev.get("failures") or []:
+                if isinstance(f, str) and f.startswith("project_check:"):
+                    s = f.split(":", 1)[1]
+                    project_check_fails[s] = project_check_fails.get(s, 0) + 1
+                elif f:
+                    gate_fail_counts[str(f)] = gate_fail_counts.get(str(f), 0) + 1
+            for w in ev.get("warnings") or []:
+                if isinstance(w, str) and w.startswith("project_check:"):
+                    s = w.split(":", 1)[1]
+                    project_check_warns[s] = project_check_warns.get(s, 0) + 1
+                elif w:
+                    heuristic_warn_counts[str(w)] = heuristic_warn_counts.get(str(w), 0) + 1
+        elif kind == "review-packet":
+            if ev.get("blocked") == "untouched_findings":
+                untouched_blocks.append({"phase": ph, "untouched_ids": ev.get("untouched_ids") or []})
+            if ev.get("test_only_delta"):
+                test_only_deltas += 1
+            if int(ev.get("untouched_sibling_hits") or 0) > 0:
+                high_churn_phases.setdefault(ph, {"fix_cycles": 0, "untouched_sibling_hits": 0})["untouched_sibling_hits"] += int(ev["untouched_sibling_hits"])
+            for fid, reason in (ev.get("ack_untouched") or {}).items():
+                ack_overrides.append({"phase": ph, "id": fid, "reason": reason})
+        elif kind == "accept-review":
+            fc = int(ev.get("fix_cycles") or 0)
+            if fc >= 3:
+                entry = high_churn_phases.setdefault(ph, {"fix_cycles": 0, "untouched_sibling_hits": 0})
+                entry["fix_cycles"] = max(entry["fix_cycles"], fc)
+            if not ev.get("ok"):
+                for c, n in (ev.get("categories") or {}).items():
+                    cat_counts[c] = cat_counts.get(c, 0) + int(n)
+                for rf in ev.get("repeat_files") or []:
+                    repeat_files.add(str(rf))
+        elif kind == "note":
+            item = {"phase": ph, "message": ev.get("message", "")}
+            if ev.get("scope") == "generic":
+                generic_notes.append(item)
+            else:
+                repo_notes.append(item)
+
+    repeated_heuristics = {k: v for k, v in sorted(heuristic_warn_counts.items()) if v >= 2}
+    generic_signals = {
+        "untouched_blocks": untouched_blocks,
+        "ack_untouched_overrides": ack_overrides,
+        "test_only_delta_cycles": test_only_deltas,
+        "high_churn_phases": high_churn_phases,
+        "repeated_heuristic_warnings": repeated_heuristics,
+        "notes": generic_notes,
+    }
+    local_repo_signals = {
+        "project_check_warnings": project_check_warns,
+        "project_check_failures": project_check_fails,
+        "gate_failure_counts": gate_fail_counts,
+        "recurring_finding_categories": cat_counts,
+        "repeat_files": sorted(repeat_files),
+        "notes": repo_notes,
+    }
+
+    if getattr(args, "markdown", False):
+        lines = [f"## SpecGate Diagnostic Retro — `{state['plan_name']}` ({len(events)} events)", ""]
+        lines.append("### Generic Skill Signals (candidates for `specgate` itself)")
+        if untouched_blocks:
+            lines.append(f"- `untouched_findings` blocks: {len(untouched_blocks)} ({[b['phase'] for b in untouched_blocks]})")
+        if ack_overrides:
+            lines.append(f"- `--ack-untouched` overrides: {len(ack_overrides)} — " + "; ".join(f"{a['phase']}:{a['id']}={a['reason']}" for a in ack_overrides[:5]))
+        if test_only_deltas:
+            lines.append(f"- Test-only delta review cycles: {test_only_deltas}")
+        if high_churn_phases:
+            lines.append(f"- High-churn / untouched-sibling phases: {high_churn_phases}")
+        if repeated_heuristics:
+            lines.append(f"- Repeated heuristic warnings (>=2x): {repeated_heuristics}")
+        for n in generic_notes:
+            pfx = f"[{n['phase']}] " if n["phase"] else ""
+            lines.append(f"- Note: {pfx}{n['message']}")
+        if len(lines) == 3:
+            lines.append("- _(none)_")
+        lines.append("")
+        lines.append("### Local Repo Signals (candidates for `.specgate/checks/` or `plan.md`)")
+        repo_start = len(lines)
+        if project_check_warns:
+            lines.append(f"- Project check warnings: {project_check_warns}")
+        if project_check_fails:
+            lines.append(f"- Project check failures: {project_check_fails}")
+        if gate_fail_counts:
+            lines.append(f"- Mechanical gate failures: {gate_fail_counts}")
+        if cat_counts:
+            lines.append(f"- Rejected finding categories: {cat_counts}")
+        if repeat_files:
+            lines.append(f"- Repeat-offender files: {sorted(repeat_files)}")
+        for n in repo_notes:
+            pfx = f"[{n['phase']}] " if n["phase"] else ""
+            lines.append(f"- Note: {pfx}{n['message']}")
+        if len(lines) == repo_start:
+            lines.append("- _(none)_")
+        print("\n".join(lines))
+        return
+
+    _out({
+        "ok": True,
+        "plan_name": state["plan_name"],
+        "diag_enabled": _diag_enabled(state),
+        "event_count": len(events),
+        "generic_skill_signals": generic_signals,
+        "local_repo_signals": local_repo_signals,
+    })
+
+
 # ── CLI Wiring ──────────────────────────────────────────────────
 
 
@@ -3755,6 +3994,12 @@ def main() -> None:
         default=[],
         dest="ignore_dirty",
         help="Repo-relative path or glob for unrelated shared-worktree dirty files (repeatable)",
+    )
+    s.add_argument(
+        "--diag",
+        action="store_true",
+        dest="diag",
+        help="Enable diagnostic mode (passive events.jsonl telemetry + end-of-plan retro prompt)",
     )
 
     s = sub.add_parser("start-phase", parents=[plan_parent], help="Start the next sequential phase")
@@ -3851,6 +4096,13 @@ def main() -> None:
 
     s = sub.add_parser("deferred", parents=[plan_parent], help="List accepted Medium/Low follow-up findings across phases")
     s.add_argument("--markdown", action="store_true", help="Emit Markdown follow-up ledger instead of JSON")
+    s = sub.add_parser("note", parents=[plan_parent], help="Record a 1-line qualitative diagnostic note (generic skill vs local repo)")
+    s.add_argument("message", help="Concise observation")
+    s.add_argument("--scope", choices=("generic", "repo"), default="repo", help="Whether this observation applies to generic specgate or this local repo")
+    s.add_argument("--phase", default="", help="Optional phase ID")
+
+    s = sub.add_parser("retro", parents=[plan_parent], help="Aggregate diagnostic events.jsonl into Generic Skill vs Local Repo signals")
+    s.add_argument("--markdown", action="store_true", help="Emit Markdown retro summary instead of JSON")
 
     s = sub.add_parser(
         "check-gate",
@@ -3882,6 +4134,8 @@ def main() -> None:
         "ignore-dirty": cmd_ignore_dirty,
         "status": cmd_status,
         "deferred": cmd_deferred,
+        "note": cmd_note,
+        "retro": cmd_retro,
     }
     dispatch[args.cmd](args)
 
