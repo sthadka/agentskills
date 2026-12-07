@@ -2354,3 +2354,84 @@ class TestFeedbackImprovements:
         assert r_md.returncode == 0
         assert "### Generic Skill Signals" in r_md.stdout
         assert "### Local Repo Signals" in r_md.stdout
+
+    def test_forbid_vacuous_paths_comma_split_skip_comments_asset_globs_and_verify_polish_errors(self, repo: Path):
+        """Forbid splits comma paths, hard-fails vacuous 0-file paths, supports (code-only); Asset-Globs/Ignore-Dirs compile; --verify-polish returns inner check-phase failures."""
+        plan = repo / "plan.md"
+        plan.write_text(
+            "# Polish & Ban Plan\n"
+            "- Asset-Globs: `gen/**`\n"
+            "- Ignore-Dirs: `vendor_gen`\n\n"
+            "## Phase p1: Core\n"
+            "- Mode: direct\n"
+            "- Gate: `true`\n\n"
+            "### REQ-1: Clean ban & comments\n"
+            "- Summary: `run` MUST avoid banned token in code.\n"
+            "- Forbid: `BANNED_TOK` in `src/a.ts,src/b.ts` (code-only)\n"
+        )
+        code_cmp, _ = sg(repo, ["compile-manifest", "plan.md", "--no-vale", "--out", ".specgate/contracts.json"])
+        assert code_cmp == 0
+        compiled = json.loads((repo / ".specgate/contracts.json").read_text())
+        assert compiled["asset_globs"] == ["gen/**"]
+        assert compiled["ignore_dirs"] == ["vendor_gen"]
+        ban = compiled["phases"][0]["requirements"][0]["must_not_exist"][0]
+        assert ban["paths"] == ["src/a.ts", "src/b.ts"]
+        assert ban["skip_comments"] is True
+
+        assert sg(repo, ["init", "banfix", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+
+        # 1. Vacuous ban paths (src/a.ts, src/b.ts don't exist yet) MUST hard-fail!
+        (repo / "gen").mkdir()
+        (repo / "gen" / "models.ts").write_text("// @ts-ignore: generated\nexport const g = 1;\n")
+        _git(repo, "add", "gen/")
+        _git(repo, "commit", "-q", "-m", "add generated asset only")
+        code_vac, chk_vac = sg(repo, ["check-phase", "p1"])
+        assert code_vac == 1
+        assert any(f.get("check") == "must_not_exist" and "0 files" in f.get("reason", "") for f in chk_vac["failures"])
+        # Asset-Globs: gen/** MUST NOT fail dead_code_markers on // @ts-ignore
+        assert chk_vac["checks"]["dead_code_markers"]["passed"] is True
+
+        # 2. Comment-only BANNED_TOK passes under (code-only), while code occurrence fails!
+        (repo / "src").mkdir()
+        (repo / "src" / "a.ts").write_text("// mentions BANNED_TOK in doc comment\nexport const a = 1;\n")
+        (repo / "src" / "b.ts").write_text("/* multi-line\n * BANNED_TOK in block comment\n */\nexport const b = 2;\n")
+        _git(repo, "add", "src/")
+        _git(repo, "commit", "-q", "-m", "comment-only mentions")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+
+        # Pass review at current HEAD so we can test --verify-polish failure detail propagation
+        _, pkt = sg(repo, ["review-packet", "p1"])
+        rev = repo / pkt["expected_review_json"]
+        rev.write_text(json.dumps({
+            "phase_id": "p1",
+            "reviewed_sha": pkt["reviewed_sha"],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "src/a.ts:2"}],
+            "findings": [],
+            "summary": "Clean.",
+        }))
+        assert sg(repo, ["accept-review", "p1", str(rev)])[0] == 0
+
+        # Introduce BANNED_TOK in real code in src/b.ts -> --verify-polish MUST fail AND include polish_failures details!
+        (repo / "src" / "b.ts").write_text("export const b = BANNED_TOK;\n")
+        _git(repo, "add", "src/b.ts")
+        _git(repo, "commit", "-q", "-m", "polish breaks ban")
+        code_vp, vp = sg(repo, ["close-phase", "p1", "--verify-polish"])
+        assert code_vp == 1
+        assert any(f.get("check") == "must_not_exist" and "src/b.ts:1" in f.get("hits", []) for f in vp.get("polish_failures", []))
+
+        # 3. Direct `eslint .` recognized as full-tree static check in _detect_uncovered_gate_packages
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("sg_mod2", str(SG_PY))
+        sg_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sg_mod)
+        (repo / "ui" / "src" / "views").mkdir(parents=True)
+        (repo / "ui" / "src" / "core").mkdir(parents=True)
+        (repo / "ui" / "src" / "core" / "flags.ts").write_text("export const f = 1;\n")
+        (repo / "ui" / "src" / "views" / "V.tsx").write_text("export const V = () => null;\n")
+        (repo / "ui" / "src" / "views" / "V.test.tsx").write_text("test('v', () => {});\n")
+        assert sg_mod._detect_uncovered_gate_packages(
+            "cd ui && npx eslint . && npx tsc --noEmit && npx vitest run src/views/V.test.tsx",
+            ["ui/src/core/flags.ts", "ui/src/views/V.tsx"],
+            root=repo,
+        ) == []

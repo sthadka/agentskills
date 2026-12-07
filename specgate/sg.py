@@ -829,6 +829,8 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
     ignore_dirty_globs: list[str] = []
     test_harness_notes: list[str] = []
     checks_dirs: list[str] = []
+    asset_globs: list[str] = []
+    ignore_dirs: list[str] = []
     cur_phase: dict[str, Any] | None = None
     cur_req: dict[str, Any] | None = None
     phase_re = re.compile(r"^#{2,3}\s+Phase\s+([A-Za-z0-9._-]+)(?:\s*[:—-]\s*(.+))?$", re.IGNORECASE)
@@ -876,6 +878,22 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
                     for t in toks:
                         if t not in checks_dirs:
                             checks_dirs.append(t)
+                elif top_key in ("asset-globs", "asset_globs", "assets"):
+                    toks = _extract_backtick_tokens(top_val) or [
+                        v.strip() for v in top_val.split(",") if v.strip()
+                    ]
+                    for raw_t in toks:
+                        for t in (p.strip() for p in raw_t.split(",") if p.strip()):
+                            if t not in asset_globs:
+                                asset_globs.append(t)
+                elif top_key in ("ignore-dirs", "ignore_dirs"):
+                    toks = _extract_backtick_tokens(top_val) or [
+                        v.strip() for v in top_val.split(",") if v.strip()
+                    ]
+                    for raw_t in toks:
+                        for t in (p.strip() for p in raw_t.split(",") if p.strip()):
+                            if t not in ignore_dirs:
+                                ignore_dirs.append(t)
             continue
         rm = req_heading_re.match(line) or req_bullet_re.match(line)
         if rm:
@@ -941,7 +959,17 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
                 if toks:
                     ban: dict[str, Any] = {"pattern": toks[0]}
                     if len(toks) > 1:
-                        ban["paths"] = toks[1:]
+                        paths: list[str] = []
+                        for raw_p in toks[1:]:
+                            for part in raw_p.split(","):
+                                part = part.strip()
+                                if part and part not in paths:
+                                    paths.append(part)
+                        if paths:
+                            ban["paths"] = paths
+                    rest_val = re.sub(r"`[^`]+`", " ", val)
+                    if re.search(r"\b(?:code[-_ ]?only|skip[-_ ]?comments|ignore[-_ ]?comments)\b", rest_val, re.IGNORECASE):
+                        ban["skip_comments"] = True
                     cur_req.setdefault("must_not_exist", []).append(ban)
             elif key in ("counterparts", "counterpart-files", "counterpart_files"):
                 toks = _extract_backtick_tokens(val)
@@ -962,6 +990,10 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
         result["test_harness_notes"] = test_harness_notes
     if checks_dirs:
         result["checks_dir"] = checks_dirs[0] if len(checks_dirs) == 1 else checks_dirs
+    if asset_globs:
+        result["asset_globs"] = asset_globs
+    if ignore_dirs:
+        result["ignore_dirs"] = ignore_dirs
     return result
 
 
@@ -1256,6 +1288,11 @@ def _detect_uncovered_gate_packages(
                 if not t.startswith("-"):
                     t_pos.append(t)
             if not t_pos:
+                full_check_scopes.append(seg_dir)
+        elif any(t in ("eslint", "biome") or t.endswith(("/eslint", "/biome")) for t in toks):
+            l_idx = next(i for i, t in enumerate(toks) if t in ("eslint", "biome") or t.endswith(("/eslint", "/biome")))
+            l_pos = [t.strip("'\"") for t in toks[l_idx + 1:] if not t.startswith("-") and t not in ("check", "lint", "ci")]
+            if not l_pos or any(t in (".", "./", "./src", "src") for t in l_pos):
                 full_check_scopes.append(seg_dir)
 
         if not runner_kind:
@@ -2260,13 +2297,54 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
                 f for f in pool
                 if _matches_any_glob(f, ban_paths) and (not ban_excl or not _matches_any_glob(f, ban_excl))
             ]
+            if ban_paths and not scoped:
+                req_failures.append(
+                    f"must_not_exist paths {ban_paths} matched 0 files for pattern '{ban['pattern']}' (vacuous ban — fix path/glob)"
+                )
+                failures.append({
+                    "check": "must_not_exist",
+                    "req_id": rid,
+                    "pattern": ban["pattern"],
+                    "paths": ban_paths,
+                    "reason": "paths matched 0 files (vacuous ban check)",
+                    "hits": [],
+                })
+                continue
+            skip_comments = bool(ban.get("skip_comments", False))
             ban_hits: list[str] = []
             for f in scoped:
                 txt = get_text(f)
                 if txt is None:
                     continue
+                in_block_comment = False
                 for lineno, line in enumerate(txt.splitlines(), 1):
-                    if pat.search(line):
+                    scan_line = line
+                    if skip_comments:
+                        stripped = line.lstrip()
+                        if in_block_comment:
+                            end_i = stripped.find("*/")
+                            if end_i == -1:
+                                continue
+                            in_block_comment = False
+                            scan_line = stripped[end_i + 2:]
+                            stripped = scan_line.lstrip()
+                        if stripped.startswith(("//", "#", "--", "* ", "*\t")) or stripped == "*":
+                            continue
+                        if stripped.startswith("{/*"):
+                            end_i = stripped.find("*/}")
+                            if end_i == -1:
+                                in_block_comment = True
+                                continue
+                            scan_line = stripped[end_i + 3:]
+                        elif stripped.startswith("/*"):
+                            end_i = stripped.find("*/")
+                            if end_i == -1:
+                                in_block_comment = True
+                                continue
+                            scan_line = stripped[end_i + 2:]
+                        if not scan_line.strip():
+                            continue
+                    if pat.search(scan_line):
                         ban_hits.append(f"{f}:{lineno}")
                         if len(ban_hits) >= 10:
                             break
@@ -2281,7 +2359,6 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
                     "reason": ban.get("reason", ""),
                     "hits": ban_hits,
                 })
-
         # 6. Optional per-requirement executable verify_cmd (deduplicated within phase)
         vcmd = _expand_gate_cmd(str(req.get("verify_cmd", "")).strip())
         if vcmd:
@@ -3496,6 +3573,7 @@ def cmd_close_phase(args: argparse.Namespace) -> None:
     polished_followups: list[dict[str, Any]] = []
     polish_sweep: list[dict[str, Any]] = []
     polish_files: list[str] = []
+    polish_check_failures: list[dict[str, Any]] = []
     prev_accepted_sha = str(pstate.get("last_accepted_sha") or pstate.get("reviewed_sha") or "").strip()
 
     if verify_polish and not errors and (not pstate.get("review_pass") or pstate.get("reviewed_sha") != head):
@@ -3540,8 +3618,15 @@ def cmd_close_phase(args: argparse.Namespace) -> None:
             state, state_path = _load_state(root, state["plan_name"])
             pstate = state["phases"][args.phase_id]
             if r_chk.returncode != 0 or not pstate.get("mechanical_pass") or pstate.get("checked_sha") != head:
-                errors.append(f"Mechanical gate (`check-phase`) failed on polish commit ({head[:10]}).")
-
+                try:
+                    chk_json = json.loads(r_chk.stdout or "{}")
+                    if isinstance(chk_json.get("failures"), list):
+                        polish_check_failures = chk_json["failures"]
+                except json.JSONDecodeError:
+                    pass
+                fail_names = [str(f.get("check", "?")) for f in polish_check_failures]
+                sfx = f" ({', '.join(fail_names)})" if fail_names else ""
+                errors.append(f"Mechanical gate (`check-phase`) failed on polish commit ({head[:10]}){sfx}.")
         if not errors:
             raw_acc = pstate.get("last_accepted_findings_raw") or pstate.get("accepted_followup_findings") or []
             polish_sweep = _run_sibling_sweep(root, raw_acc, manifest.get("test_globs", DEFAULT_TEST_GLOBS))
@@ -3581,6 +3666,8 @@ def cmd_close_phase(args: argparse.Namespace) -> None:
 
     if errors:
         payload: dict[str, Any] = {"ok": False, "phase": args.phase_id, "errors": errors}
+        if polish_check_failures:
+            payload["polish_failures"] = polish_check_failures
         if dirty_info["blocking"]:
             payload["dirty_files"] = dirty_info["blocking"][:20]
             payload["protected_dirty_files"] = dirty_info["protected"][:10]

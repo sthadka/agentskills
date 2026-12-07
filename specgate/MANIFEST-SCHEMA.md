@@ -46,8 +46,8 @@ Embed a fenced ```` ```specgate ```` JSON block anywhere in `plan.md`; `compile-
 |---|---|---|---|
 | `name` | `string` | Optional | Human-readable plan title |
 | `test_globs` | `string[]` | Optional | Test file globs excluded from `must_define` & `must_consume_in_non_test`. Defaults cover `*_test.*`, `*.test.*`, `*.spec.*`, `test_*.*`, `*/test/*`, `*/tests/*`, `*/__tests__/*`, `*/testdata/*`, `*/fixtures/*`. |
-| `asset_globs` | `string[]` | Optional | Additional static/binary/generated globs merged with defaults (fonts, images, `LICENSE*`, lockfiles) and excluded from `blast_radius` (`max_files`), e.g. `["gen/**"]`. |
-| `ignore_dirs` | `string[]` | Optional | Additional ignored directories merged with `.git`, `node_modules`, `dist`, `target`, `vendor`, `.venv`, etc. |
+| `asset_globs` | `string[]` | Optional | Additional static/binary/generated globs merged with defaults (fonts, images, `LICENSE*`, lockfiles) and excluded from `blast_radius` (`max_files`) and `dead_code_markers`, e.g. `["gen/**"]`. Compiled from top-level `Asset-Globs:` in `plan.md`. |
+| `ignore_dirs` | `string[]` | Optional | Additional ignored directories merged with `.git`, `node_modules`, `dist`, `target`, `vendor`, `.venv`, etc. Compiled from top-level `Ignore-Dirs:` in `plan.md`. |
 | `ignore_dirty_globs` | `string[]` | Optional | Repo-relative paths or globs for known unrelated shared-worktree dirty files (catch-all wildcards like `*`/`**` rejected; never overrides phase diff or `counterpart_files`). |
 | `test_harness_notes` | `string[]` | Optional | Repo test-runner constraints (e.g. `happy-dom` vs `jsdom`, `@types/node` scope) rendered in `review-packet` under `Test Harness Constraints`. |
 | `checks_dir` | `string \| string[]` | Optional | Additional repo-relative directory (or list) of executable project-specific check scripts run alongside `.specgate/checks/` (`exit 0` pass, `2` warn, non-zero fail). Compiled from top-level `Checks-Dir:` in `plan.md`. |
@@ -74,7 +74,7 @@ Embed a fenced ```` ```specgate ```` JSON block anywhere in `plan.md`; `compile-
 | `summary` | `string` | **Yes** | Observable behavior required by the spec. |
 | `must_define` | `string[]` | Optional | Exact symbols/tokens that MUST appear in ≥1 non-test production file. |
 | `must_consume_in_non_test` | `ConsumerRule[]` | Optional | Anti-dead-code check on **non-test files only**. Supports `symbol` (literal) or `consume_pattern` (regex), `min_files` (default `2`), `min_occurrences` (defaults to `2` when `min_files: 1` without `consume_pattern`, or `1` with `consume_pattern`), `include_globs`, `exclude_globs`. Handles single-file CSS tokens cleanly (e.g. `{"consume_pattern": "var\\(--tok\\)", "min_files": 1}`). |
-| `must_not_exist` | `BanRule[]` | Optional | Forbidden regexes (`pattern`, optional `paths`, `exclude_paths`, `include_tests`, `reason`). Must have `0` matches. |
+| `must_not_exist` | `BanRule[]` | Optional | Forbidden regexes (`pattern`, optional `paths`, `exclude_paths`, `include_tests`, `skip_comments`, `reason`). Must have `0` matches; non-empty `paths` matching `0` files hard-fails as vacuous. In `plan.md`, write ``Forbid: `pat` in `a.ts`, `b.ts` (code-only)`` (comma-separated paths inside backticks also split automatically). |
 | `counterpart_files` | `string[]` | Optional | Files on the other half of a contract seam handed to the fresh `reviewer`. |
 | `counterparts` | `string[]` | Optional | Plain-text seam contracts the reviewer verifies against actual integration test assertions (no brittle test-name regexes). |
 | `negative_boundaries` | `string[]` | Optional | Plain-text `Do not ...` boundary rules the reviewer verifies are asserted in tests. |
