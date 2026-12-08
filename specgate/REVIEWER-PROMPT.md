@@ -20,7 +20,7 @@ SpecGate does **not** duplicate tech-stack review checklists. Instead, every pha
 4. **Verify real test assertions & test economy (no mocked islands, SSR blindspots, or test bloat):**
    - For every `counterparts` and `negative_boundaries` item in the review packet, read the test code.
    - If a test mocks away one side of a declared counterpart seam, file a finding.
-   - If interactive UI, keyboard, or async behavior has only static/SSR markup tests or asserts exported constant arrays without mounting/exercising the real surface, file a finding.
+   - If interactive UI, keyboard, or async behavior has only static/SSR markup tests, asserts exported constant arrays without mounting/exercising the real surface, or guards assertions inside conditional `if (el)` branches that silently skip when null, file a finding.
    - If a declared negative boundary has no explicit assertion, file a finding.
    - For changed exported contracts/components with optional parameters or props, verify 1-hop callers wire them, child wrappers react to prop updates, and tests cover the omitted/default path — not just populated fixtures.
    - **Ban superficial non-mutation tests:** If the diff claims immutability/isolation via shallow copy or copy-elision, file a `high` or `medium` finding when tests only assert top-level `len(...)` / `nil` after a read-only call; require nested pointer/map non-aliasing checks (`NotSame` / identity assertions) or post-call in-place mutation of nested slices/structs/maps under `-race`.

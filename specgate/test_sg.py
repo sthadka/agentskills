@@ -801,29 +801,29 @@ class TestSharedWorktreeResilience:
         code, init_b = sg(repo, ["init", "plan-b", "--manifest", str(mp_b)])
         assert code == 0
         assert init_b["concurrent_active_plans"] == ["plan-a"]
-        assert any("git worktree" in w and "--plan plan-b" in w for w in init_b["warnings"])
+        assert init_b["active_plan_preserved"] is True
+        assert any("git worktree" in w and "SPECGATE_PLAN=plan-b" in w for w in init_b["warnings"])
 
-        # Even though .specgate/active-plan now points to plan-b, --plan (both positions) and SPECGATE_PLAN target plan-a
-        code, st_top = sg(repo, ["--plan", "plan-a", "status"])
-        assert code == 0
-        assert st_top["plan_name"] == "plan-a"
-        assert st_top["phases"][0]["id"] == "p-a"
-
-        code, st_sub = sg(repo, ["status", "--plan", "plan-a"])
-        assert code == 0
-        assert st_sub["plan_name"] == "plan-a"
-
-        env = dict(os.environ)
-        env["SPECGATE_PLAN"] = "plan-a"
-        code, st_env = sg(repo, ["status"], env=env)
-        assert code == 0
-        assert st_env["plan_name"] == "plan-a"
-
-        # Default without --plan/env still resolves active-plan (plan-b)
+        # .specgate/active-plan stays on unfinished plan-a unless --set-active is passed
         code, st_def = sg(repo, ["status"])
         assert code == 0
-        assert st_def["plan_name"] == "plan-b"
+        assert st_def["plan_name"] == "plan-a"
 
+        # --plan (both positions) and SPECGATE_PLAN target plan-b explicitly
+        code, st_top = sg(repo, ["--plan", "plan-b", "status"])
+        assert code == 0
+        assert st_top["plan_name"] == "plan-b"
+        assert st_top["phases"][0]["id"] == "p-b"
+
+        code, st_sub = sg(repo, ["status", "--plan", "plan-b"])
+        assert code == 0
+        assert st_sub["plan_name"] == "plan-b"
+
+        env = dict(os.environ)
+        env["SPECGATE_PLAN"] = "plan-b"
+        code, st_env = sg(repo, ["status"], env=env)
+        assert code == 0
+        assert st_env["plan_name"] == "plan-b"
         # Subcommand operations work cleanly against plan-a via --plan
         assert sg(repo, ["check-phase", "p-a", "--plan", "plan-a"])[0] == 0
         code, pkt = sg(repo, ["review-packet", "p-a", "--plan", "plan-a"])
@@ -2589,3 +2589,50 @@ class TestFeedbackImprovements:
         assert r_md.returncode == 0
         assert "deferred (Belongs in upstream library)" in r_md.stdout
         assert "All phases closed" in r_md.stdout
+
+    def test_gate_changed_placeholders_counterpart_dedup_and_line_anchors(self, repo: Path):
+        """{changed_files}/{changed_test_files} expand in Gate:; counterpart_files deduplicate diff files while preserving file:start-end anchors and dirty protection."""
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "python3 -c 'import sys; args=sys.argv[1:]; assert \"src/a.ts\" in args and \"src/a.test.ts\" in args, args' {changed_files} {changed_test_files}",
+                "requirements": [{
+                    "id": "REQ-1",
+                    "summary": "Verify changed placeholders and anchored counterparts",
+                    "counterpart_files": ["src/a.ts", "src/a.ts:10-20", "src/big.ts:100-140"],
+                }],
+            }]
+        })
+        # Step 0 check-gate skips {changed_*} cleanly before any phase edits
+        code_cg, cg = sg(repo, ["check-gate", "p1"])
+        assert code_cg == 0
+        assert cg["results"][0]["skipped"] is True
+
+        assert sg(repo, ["init", "pholder", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        (repo / "src").mkdir()
+        (repo / "src" / "a.ts").write_text("export const a = 1;\n")
+        (repo / "src" / "a.test.ts").write_text("test('a', () => {});\n")
+        (repo / "src" / "big.ts").write_text("export const big = 1;\n")
+        _git(repo, "add", "src/")
+        _git(repo, "commit", "-q", "-m", "p1 impl")
+
+        # Dirtying src/big.ts (referenced via src/big.ts:100-140) MUST still be protected!
+        (repo / "src" / "big.ts").write_text("export const big = 2;\n")
+        code_ig, _ = sg(repo, ["ignore-dirty", "src/big.ts"])
+        assert code_ig == 1
+        _git(repo, "checkout", "--", "src/big.ts")
+
+        code_chk, chk = sg(repo, ["check-phase", "p1"])
+        assert code_chk == 0
+        assert "src/a.ts" in chk["checks"]["strict_gate"]["cmd"]
+        assert "src/a.test.ts" in chk["checks"]["strict_gate"]["cmd"]
+
+        code_pkt, pkt = sg(repo, ["review-packet", "p1"])
+        assert code_pkt == 0
+        pkt_text = (repo / pkt["packet_file"]).read_text()
+        # Whole-file src/a.ts (already in diff) deduplicated, while anchored src/a.ts:10-20 and src/big.ts:100-140 remain!
+        cp_line = next(l for l in pkt_text.splitlines() if "Counterpart seam files to read" in l)
+        assert "`src/a.ts`," not in cp_line
+        assert "`src/a.ts:10-20`" in cp_line
+        assert "`src/big.ts:100-140`" in cp_line

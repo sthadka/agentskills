@@ -623,8 +623,9 @@ def _phase_protected_paths(root: Path, phase: dict[str, Any], start_sha: str) ->
             raw = str(cp or "").strip()
             if not raw:
                 continue
-            norm = _norm_rel_path(raw)
-            if raw.endswith("/") or (root / norm).is_dir():
+            raw_path = _finding_file_path(raw) or raw
+            norm = _norm_rel_path(raw_path)
+            if raw_path.endswith("/") or (root / norm).is_dir():
                 p = norm.rstrip("/")
                 if p:
                     prefixes.append(p)
@@ -1708,7 +1709,32 @@ def cmd_check_gate(args: argparse.Namespace) -> None:
         pid = ph["id"]
         pstate = ((state or {}).get("phases") or {}).get(pid, {})
         start_sha = str(pstate.get("start_sha") or base_sha)
-        expanded = str(ph["strict_gate_cmd"]).replace("{base_sha}", base_sha).replace("{start_sha}", start_sha)
+        raw_gate = str(ph["strict_gate_cmd"])
+        uses_changed_ph = any(tok in raw_gate for tok in ("{changed_files}", "{changed_test_files}", "{changed_all_files}"))
+        if uses_changed_ph and start_sha == head:
+            results.append({
+                "phase": pid,
+                "cmd": raw_gate,
+                "passed": True,
+                "exit_code": 0,
+                "duration_sec": 0.0,
+                "skipped": True,
+                "reason": "uses {changed_*} placeholder (no phase commits yet)",
+            })
+            continue
+        expanded = raw_gate.replace("{base_sha}", base_sha).replace("{start_sha}", start_sha)
+        if uses_changed_ph:
+            tg = manifest.get("test_globs", DEFAULT_TEST_GLOBS)
+            ag = list(DEFAULT_ASSET_GLOBS) + list(manifest.get("asset_globs", []))
+            cf_all = _changed_files_since(root, start_sha)
+            cf_tests = [f for f in cf_all if _is_test_file(f, tg)]
+            cf_prod = [f for f in cf_all if not _is_test_file(f, tg) and not _is_asset_file(f, ag)]
+            expanded = (
+                expanded
+                .replace("{changed_files}", " ".join(shlex.quote(f) for f in cf_prod))
+                .replace("{changed_test_files}", " ".join(shlex.quote(f) for f in cf_tests))
+                .replace("{changed_all_files}", " ".join(shlex.quote(f) for f in cf_all))
+            )
         norm = " ".join(expanded.split())
         if norm in cmd_cache:
             rc, dur, excerpt, log_rel = cmd_cache[norm]
@@ -1846,18 +1872,27 @@ def cmd_init(args: argparse.Namespace) -> None:
         "phases": phase_states,
     }
     concurrent_plans = _other_unfinished_plans(root, exclude=args.plan_name)
+    active_file = sg_dir / ACTIVE_PLAN_FILE
+    cur_active = active_file.read_text().strip() if active_file.exists() else ""
+    preserve_active = bool(cur_active and cur_active != args.plan_name and cur_active in concurrent_plans and not getattr(args, "set_active", False))
     if concurrent_plans:
+        act_note = (
+            f"Preserved existing `.specgate/active-plan` (`{cur_active}`); pass `--set-active` to switch it or run `export SPECGATE_PLAN={args.plan_name}`."
+            if preserve_active
+            else f"if staying in this checkout, pass `--plan {args.plan_name}` or set `SPECGATE_PLAN={args.plan_name}` on every sg.py command."
+        )
         warnings.append(
             f"Other unfinished SpecGate plan(s) exist in this checkout: {concurrent_plans}. "
             "For parallel agents making commits/builds, use a separate git worktree (ask the user before creating one); "
-            f"if staying in this checkout, pass `--plan {args.plan_name}` or set `SPECGATE_PLAN={args.plan_name}` on every sg.py command."
+            + act_note
         )
 
     git_excluded = _ensure_git_info_exclude(root, f"{SPECGATE_DIR}/")
 
     state_path = plan_dir / STATE_FILE
     _save_state(state, state_path)
-    _atomic_write_text(sg_dir / ACTIVE_PLAN_FILE, args.plan_name + "\n")
+    if not preserve_active:
+        _atomic_write_text(active_file, args.plan_name + "\n")
 
     _out({
         "ok": True,
@@ -1865,6 +1900,7 @@ def cmd_init(args: argparse.Namespace) -> None:
         "state_path": str(state_path),
         "base_sha": base_sha,
         "git_excluded": git_excluded,
+        "active_plan_preserved": preserve_active,
         "baseline_dirty_files": sorted(baseline_dirty.keys()),
         "ignored_dirty_globs": init_ignore_dirty,
         "concurrent_active_plans": concurrent_plans,
@@ -2121,10 +2157,24 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
 
     base_sha = str(state.get("base_sha", "") or "")
     start_sha = pstate.get("start_sha") or base_sha
+    asset_globs = list(DEFAULT_ASSET_GLOBS) + list(manifest.get("asset_globs", []))
+    changed_files = _changed_files_since(root, start_sha, ignore_working_tree=ignored_dirty_set)
+    changed_test_files = [f for f in changed_files if _is_test_file(f, test_globs)]
+    changed_asset_files = [
+        f for f in changed_files if not _is_test_file(f, test_globs) and _is_asset_file(f, asset_globs)
+    ]
+    changed_prod_files = [
+        f for f in changed_files if not _is_test_file(f, test_globs) and not _is_asset_file(f, asset_globs)
+    ]
 
     def _expand_gate_cmd(cmd: str) -> str:
-        return cmd.replace("{base_sha}", base_sha).replace("{start_sha}", start_sha)
-
+        return (
+            cmd.replace("{base_sha}", base_sha)
+            .replace("{start_sha}", start_sha)
+            .replace("{changed_files}", " ".join(shlex.quote(f) for f in changed_prod_files))
+            .replace("{changed_test_files}", " ".join(shlex.quote(f) for f in changed_test_files))
+            .replace("{changed_all_files}", " ".join(shlex.quote(f) for f in changed_files))
+        )
     # 1. Strict toolchain gate command
     cmd_cache: dict[str, subprocess.CompletedProcess[str]] = {}
 
@@ -2221,16 +2271,6 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
             })
 
     # 3, 4, 5, 6. Per-requirement deterministic code invariants
-    asset_globs = list(DEFAULT_ASSET_GLOBS) + list(manifest.get("asset_globs", []))
-    start_sha = pstate.get("start_sha") or state.get("base_sha", "")
-    changed_files = _changed_files_since(root, start_sha, ignore_working_tree=ignored_dirty_set)
-    changed_test_files = [f for f in changed_files if _is_test_file(f, test_globs)]
-    changed_asset_files = [
-        f for f in changed_files if not _is_test_file(f, test_globs) and _is_asset_file(f, asset_globs)
-    ]
-    changed_prod_files = [
-        f for f in changed_files if not _is_test_file(f, test_globs) and not _is_asset_file(f, asset_globs)
-    ]
     req_results: list[dict[str, Any]] = []
     for req in phase["requirements"]:
         rid = req["id"]
@@ -2822,7 +2862,17 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
                 parts.append(f"`{lbl}` (>={mf} non-test file(s))")
             req_lines.append(f"  - Must consume: {', '.join(parts)}")
         if req.get("counterpart_files"):
-            req_lines.append(f"  - Counterpart seam files to read: {', '.join(f'`{f}`' for f in req['counterpart_files'])}")
+            changed_set_pkt = set(changed)
+            dedup_cp: list[str] = []
+            for cp in req["counterpart_files"]:
+                cp_s = str(cp).strip()
+                base_cp = _norm_rel_path(_finding_file_path(cp_s) or cp_s)
+                has_range = bool(re.search(r":\d+", cp_s))
+                if base_cp in changed_set_pkt and not has_range:
+                    continue
+                dedup_cp.append(cp_s)
+            if dedup_cp:
+                req_lines.append(f"  - Counterpart seam files to read (supports `file:start-end` anchors): {', '.join(f'`{f}`' for f in dedup_cp)}")
         if req.get("counterparts"):
             req_lines.append(f"  - Two-sided seam contracts to verify in real tests: {'; '.join(req['counterparts'])}")
         if req.get("negative_boundaries"):
@@ -3063,7 +3113,7 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
 3. **Read-only:** Do not edit repository source files. Write ONLY the JSON report to `{os.path.relpath(review_out_path, root)}` (if your agent lacks a `write` tool, emit it via `python3` `json.dumps` — e.g. `python3 -c 'import json, pathlib; report = ...; pathlib.Path("{os.path.relpath(review_out_path, root)}").write_text(json.dumps(report, indent=2) + "\\n")'` — rather than raw shell heredocs so regex escapes stay valid JSON).
 4. **Seam, test-realism & test-economy audit (`T3`–`T4`, `T10`–`T11`):**
    - For every declared counterpart seam and negative boundary below, inspect the actual test assertions.
-   - If a test mocks away one side of a seam, uses static/SSR markup where interactive DOM/async behavior changed, asserts exported constant arrays without mounting/exercising the real surface, or omits a declared negative boundary, file a finding.
+   - If a test mocks away one side of a seam, uses static/SSR markup where interactive DOM/async behavior changed, asserts exported constant arrays without mounting/exercising the real surface, guards assertions inside conditional `if (el)` branches that silently skip when null, or omits a declared negative boundary, file a finding.
    - For changed exported contracts/components with optional parameters or props, verify 1-hop callers wire them, child wrappers react to prop updates, and tests cover the omitted/default path — not just populated fixtures.
    - **Ban superficial non-mutation tests:** If the diff claims immutability/isolation via shallow copy or copy-elision, file a `high` or `medium` finding when tests only check top-level `len(...)` / `nil` after a read-only call. Require nested pointer/map non-aliasing checks (`NotSame` / identity assertions) or post-call in-place mutation of nested slices/structs/maps on shared/cached instances under `-race`.
    - Flag disproportionate test bloat (`T10` — hundreds of lines of bespoke harnesses or repetitive test boilerplate for a small/one-line change when rows in an existing table/parameterized test or shared fixture suffice) and tautological assertions (`T11` — asserting mock call wiring, grepping source text, or duplicating implementation formulas).
@@ -4161,6 +4211,12 @@ def main() -> None:
         action="store_true",
         dest="diag",
         help="Enable diagnostic mode (passive events.jsonl telemetry + end-of-plan retro prompt)",
+    )
+    s.add_argument(
+        "--set-active",
+        action="store_true",
+        dest="set_active",
+        help="Overwrite .specgate/active-plan even if another unfinished plan is already active",
     )
 
     s = sub.add_parser("start-phase", parents=[plan_parent], help="Start the next sequential phase")
