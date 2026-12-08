@@ -139,6 +139,7 @@ python3 .specgate/sg.py accept-review <phase-id> .specgate/<plan>/review-<phase-
 python3 .specgate/sg.py close-phase <phase-id>
 # If fixing 1–2 accepted Medium/Low polish items (<=3 files) after a 0-Crit/0-High pass:
 python3 .specgate/sg.py close-phase <phase-id> --verify-polish
+python3 .specgate/sg.py defer-phase <phase-id> --reason "<why out of scope / moved upstream>"
 python3 .specgate/sg.py status --markdown
 python3 .specgate/sg.py deferred --markdown
 ```

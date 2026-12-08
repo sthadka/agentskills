@@ -2543,3 +2543,49 @@ class TestFeedbackImprovements:
             ["ui/src/types/api.ts", "ui/src/views/V.tsx", "ui/src/list/Table.tsx"],
             root=repo,
         ) == ["ui/src/list"]
+
+    def test_defer_phase_preserves_audit_trail_and_unlocks_next_phase(self, repo: Path):
+        """defer-phase records reason, unlocks subsequent phases, refuses closed/committed active phases without --force, and completes plan cleanly."""
+        _write_manifest(repo, {
+            "phases": [
+                {"id": "p1", "strict_gate_cmd": "true", "requirements": [{"id": "REQ-1", "summary": "Phase 1"}]},
+                {"id": "p2", "strict_gate_cmd": "true", "requirements": [{"id": "REQ-2", "summary": "Phase 2 upstream"}]},
+                {"id": "p3", "strict_gate_cmd": "true", "requirements": [{"id": "REQ-3", "summary": "Phase 3"}]},
+            ]
+        })
+        assert sg(repo, ["init", "deferplan", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        (repo / "a.go").write_text("package a\nfunc A() {}\n")
+        _git(repo, "add", "a.go")
+        _git(repo, "commit", "-q", "-m", "p1")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        assert sg(repo, ["close-phase", "p1", "--skip-review"])[0] == 0
+
+        # Cannot defer already closed phase
+        assert sg(repo, ["defer-phase", "p1", "--reason", "too late"])[0] == 1
+
+        # Defer pending p2 with audit reason -> unlocks p3
+        code_d, d_out = sg(repo, ["defer-phase", "p2", "--reason", "Belongs in upstream library"])
+        assert code_d == 0
+        assert d_out["status"] == "deferred"
+        assert d_out["next_phase"] == "p3"
+        assert d_out["all_phases_closed"] is False
+
+        # Starting deferred p2 fails, while starting p3 succeeds!
+        assert sg(repo, ["start-phase", "p2"])[0] == 1
+        assert sg(repo, ["start-phase", "p3"])[0] == 0
+        (repo / "c.go").write_text("package c\nfunc C() {}\n")
+        _git(repo, "add", "c.go")
+        _git(repo, "commit", "-q", "-m", "p3")
+        # Active phase with committed changes refuses defer without --force
+        assert sg(repo, ["defer-phase", "p3", "--reason", "abandon"])[0] == 1
+
+        assert sg(repo, ["check-phase", "p3"])[0] == 0
+        code_cl3, cl3 = sg(repo, ["close-phase", "p3", "--skip-review"])
+        assert code_cl3 == 0
+        assert cl3["all_phases_closed"] is True
+
+        r_md = subprocess.run(["python3", str(SG_PY), "status", "--markdown"], cwd=repo, capture_output=True, text=True)
+        assert r_md.returncode == 0
+        assert "deferred (Belongs in upstream library)" in r_md.stdout
+        assert "All phases closed" in r_md.stdout

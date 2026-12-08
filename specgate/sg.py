@@ -325,7 +325,7 @@ def _other_unfinished_plans(root: Path, exclude: str = "") -> list[str]:
             continue
         phases = data.get("phases")
         if isinstance(phases, dict) and any(
-            isinstance(ps, dict) and ps.get("status") != "closed" for ps in phases.values()
+            isinstance(ps, dict) and ps.get("status") not in ("closed", "deferred") for ps in phases.values()
         ):
             unfinished.append(str(data.get("plan_name") or child.name))
     return unfinished
@@ -1994,16 +1994,15 @@ def cmd_start_phase(args: argparse.Namespace) -> None:
 
     for prev in manifest["phases"][:idx]:
         prev_st = state["phases"].get(prev["id"], {}).get("status")
-        if prev_st != "closed":
+        if prev_st not in ("closed", "deferred"):
             _fail(
-                f"Cannot start phase '{args.phase_id}' before prior phase '{prev['id']}' is closed (status='{prev_st}').",
+                f"Cannot start phase '{args.phase_id}' before prior phase '{prev['id']}' is closed or deferred (status='{prev_st}').",
                 exit_code=1,
             )
 
     pstate = state["phases"][args.phase_id]
-    if pstate["status"] == "closed":
-        _fail(f"Phase '{args.phase_id}' is already closed.", exit_code=1)
-
+    if pstate["status"] in ("closed", "deferred"):
+        _fail(f"Phase '{args.phase_id}' is already {pstate['status']}.", exit_code=1)
     head = _head_sha(root)
     pstate["status"] = "active"
     if not pstate["start_sha"]:
@@ -3713,7 +3712,10 @@ def cmd_close_phase(args: argparse.Namespace) -> None:
         accepted_followups=len(_get_phase_followups(args.phase_id, pstate)),
     )
 
-    next_phase = manifest["phases"][idx + 1]["id"] if idx + 1 < len(manifest["phases"]) else None
+    next_phase = next(
+        (ph["id"] for ph in manifest["phases"][idx + 1:] if state["phases"].get(ph["id"], {}).get("status") != "deferred"),
+        None,
+    )
     all_closed = next_phase is None
     phase_followups = _get_phase_followups(args.phase_id, pstate)
     plan_followups = _collect_plan_followups(state) if all_closed else []
@@ -3752,6 +3754,52 @@ def cmd_close_phase(args: argparse.Namespace) -> None:
     })
     _out(close_out)
 
+def cmd_defer_phase(args: argparse.Namespace) -> None:
+    root = _repo_root()
+    state, state_path = _load_state(root, _resolve_plan_name(args))
+    manifest = _load_manifest(root / state["manifest"])
+    idx, _phase = _get_phase(manifest, args.phase_id)
+    pstate = state["phases"][args.phase_id]
+    reason = str(args.reason or "").strip()
+    if not reason:
+        _fail("defer-phase requires a non-empty `--reason` explaining why the phase is deferred.", exit_code=2)
+    if pstate.get("status") == "closed":
+        _fail(f"Phase '{args.phase_id}' is already closed and cannot be deferred.", exit_code=1)
+    if pstate.get("status") == "active" and not getattr(args, "force", False):
+        start_sha = pstate.get("start_sha") or ""
+        if start_sha and _committed_changed_files(root, start_sha):
+            _fail(
+                f"Active phase '{args.phase_id}' already has committed changes since {start_sha[:10]}. "
+                "Revert/move those commits or pass `--force` to defer anyway.",
+                exit_code=1,
+            )
+    pstate["status"] = "deferred"
+    pstate["defer_reason"] = reason
+    pstate["deferred_at"] = _now()
+    _save_state(state, state_path)
+    _append_diag_event(state_path, state, "defer-phase", phase=args.phase_id, reason=reason[:200])
+
+    next_phase = next(
+        (ph["id"] for ph in manifest["phases"][idx + 1:] if state["phases"].get(ph["id"], {}).get("status") not in ("closed", "deferred")),
+        None,
+    )
+    all_closed = all(
+        state["phases"].get(ph["id"], {}).get("status") in ("closed", "deferred")
+        for ph in manifest["phases"]
+    )
+    out: dict[str, Any] = {
+        "ok": True,
+        "phase": args.phase_id,
+        "status": "deferred",
+        "defer_reason": reason,
+        "next_phase": next_phase,
+        "all_phases_closed": all_closed,
+    }
+    if all_closed and _diag_enabled(state):
+        out["diag_retro_cmd"] = f"python3 .specgate/sg.py retro --plan {state['plan_name']} --markdown"
+    _out(out)
+
+
 def cmd_status(args: argparse.Namespace) -> None:
     root = _repo_root()
     state, _ = _load_state(root, _resolve_plan_name(args))
@@ -3775,7 +3823,7 @@ def cmd_status(args: argparse.Namespace) -> None:
         target_sha = ps.get("end_sha") if ps["status"] == "closed" else head
         stale_mech = ps["mechanical_pass"] and ps.get("checked_sha") != target_sha
         stale_rev = ps["review_pass"] and ps.get("reviewed_sha") != target_sha
-        summary.append({
+        row_item: dict[str, Any] = {
             "id": pid,
             "status": ps["status"],
             "mode": ps.get("execution_mode", "direct"),
@@ -3789,7 +3837,10 @@ def cmd_status(args: argparse.Namespace) -> None:
             "requirements": req_counts.get(pid, 0),
             "warnings": len(ps.get("last_warnings") or []),
             "deferred_followups": len(_get_phase_followups(pid, ps)) if ps["status"] == "closed" else 0,
-        })
+        }
+        if ps["status"] == "deferred" and ps.get("defer_reason"):
+            row_item["defer_reason"] = ps["defer_reason"]
+        summary.append(row_item)
         if next_action.startswith("All phases closed"):
             if ps["status"] == "pending":
                 next_action = f"Run `sg.py start-phase {pid}`"
@@ -3814,8 +3865,9 @@ def cmd_status(args: argparse.Namespace) -> None:
             commits = f"`{s_sha}..{e_sha}`" if row["start_sha"] else "-"
             gd = f"{row['gate_duration_sec']:.1f}s" if isinstance(row["gate_duration_sec"], (int, float)) else "-"
             sc = f"{row['score']:.1f}" if isinstance(row["score"], (int, float)) else "-"
+            st_cell = f"deferred ({row['defer_reason']})" if row["status"] == "deferred" and row.get("defer_reason") else row["status"]
             lines.append(
-                f"| `{row['id']}` | {row['status']} | {commits} | {gd} | {sc} | {row['fix_cycles']} | {row['requirements']} |"
+                f"| `{row['id']}` | {st_cell} | {commits} | {gd} | {sc} | {row['fix_cycles']} | {row['requirements']} |"
             )
         followups = _collect_plan_followups(state)
         if followups:
@@ -4199,6 +4251,11 @@ def main() -> None:
     s.add_argument("--clear", action="store_true", help="Clear all persisted ignore-dirty patterns")
     s.add_argument("--list", action="store_true", dest="list_only", help="List persisted patterns and current dirty classification")
 
+
+    s = sub.add_parser("defer-phase", parents=[plan_parent], help="Mark a pending/uncommitted phase as deferred with an audit reason (unlocks next phase)")
+    s.add_argument("phase_id")
+    s.add_argument("--reason", required=True, help="Recorded reason for deferring/dropping this phase")
+    s.add_argument("--force", action="store_true", help="Allow deferring an active phase that already has committed changes")
     s = sub.add_parser("status", parents=[plan_parent], help="Show plan progress, SHA staleness, and next required action")
     s.add_argument("--markdown", action="store_true", help="Emit a PR-ready Markdown summary table instead of JSON")
 
@@ -4240,6 +4297,7 @@ def main() -> None:
         "accept-review": cmd_accept_review,
         "sibling-sweep": cmd_sibling_sweep,
         "close-phase": cmd_close_phase,
+        "defer-phase": cmd_defer_phase,
         "ignore-dirty": cmd_ignore_dirty,
         "status": cmd_status,
         "deferred": cmd_deferred,
