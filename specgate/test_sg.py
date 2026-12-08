@@ -2497,3 +2497,49 @@ class TestFeedbackImprovements:
         pkt2_text = (repo / pkt2["packet_file"]).read_text()
         assert pkt2_text.index("## Fix-Cycle Delta Context") < pkt2_text.index("## Methodology")
         assert "Delta-only scope (Round 2+)" in pkt2_text
+
+    def test_isolation_relaxation_ignores_whitespace_realignment_and_vite_build_vitest_exclude(self, repo: Path):
+        """gofmt-style whitespace realignment on sync.RWMutex MUST NOT trigger isolation_relaxation; pnpm exec vite build + vitest --exclude handled cleanly."""
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Struct alignment"}],
+            }]
+        })
+        (repo / "srv.go").write_text("package srv\ntype S struct {\n\tmu sync.RWMutex\n}\n")
+        _git(repo, "add", "srv.go")
+        _git(repo, "commit", "-q", "-m", "base struct")
+
+        assert sg(repo, ["init", "wsiso", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+
+        # gofmt re-aligns spacing between `mu` and `sync.RWMutex` when adding a longer field name
+        (repo / "srv.go").write_text("package srv\ntype S struct {\n\tmu          sync.RWMutex\n\tlongerField int\n}\n")
+        _git(repo, "add", "srv.go")
+        _git(repo, "commit", "-q", "-m", "gofmt align struct")
+        code_chk, chk = sg(repo, ["check-phase", "p1"])
+        assert code_chk == 0
+        assert chk["checks"]["isolation_relaxation"]["hits"] == 0
+        assert not any(w.get("check") == "isolation_relaxation" for w in chk["warnings"])
+
+        # pnpm --dir ui exec vite build covers testless ui/src/types; vitest --exclude path is NOT treated as a covered target
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("sg_mod3", str(SG_PY))
+        sg_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sg_mod)
+        (repo / "ui" / "src" / "types").mkdir(parents=True)
+        (repo / "ui" / "src" / "views").mkdir(parents=True)
+        (repo / "ui" / "src" / "list").mkdir(parents=True)
+        (repo / "ui" / "src" / "types" / "api.ts").write_text("export type X = number;\n")
+        (repo / "ui" / "src" / "views" / "V.tsx").write_text("export const V = () => null;\n")
+        (repo / "ui" / "src" / "views" / "V.test.tsx").write_text("test('v', () => {});\n")
+        (repo / "ui" / "src" / "list" / "Table.tsx").write_text("export const T = () => null;\n")
+        (repo / "ui" / "src" / "list" / "Table.test.tsx").write_text("test('t', () => {});\n")
+        cmd = "pnpm --dir ui exec vite build && pnpm --dir ui exec vitest run --exclude src/list/Table.test.tsx src/views/"
+        # ui/src/types (no tests) covered by vite build; ui/src/views covered by vitest; ui/src/list has unrun Table.test.tsx (excluded!) -> warns ONLY on ui/src/list!
+        assert sg_mod._detect_uncovered_gate_packages(
+            cmd,
+            ["ui/src/types/api.ts", "ui/src/views/V.tsx", "ui/src/list/Table.tsx"],
+            root=repo,
+        ) == ["ui/src/list"]

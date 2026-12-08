@@ -1235,7 +1235,7 @@ def _detect_uncovered_gate_packages(
             rest = toks[r_idx + 1:]
             if rest and rest[0] == "run":
                 rest = rest[1:]
-            val_flags = {"-c", "--config", "-t", "--testNamePattern", "--reporter", "--pool", "--dir", "--root", "--environment"}
+            val_flags = {"-c", "--config", "-t", "--testNamePattern", "--reporter", "--pool", "--dir", "--root", "--environment", "--exclude"}
             skip_next = False
             for t in rest:
                 if skip_next:
@@ -1264,12 +1264,18 @@ def _detect_uncovered_gate_packages(
                 if t.startswith("-"):
                     continue
                 cleaned.append(t)
-            if cleaned and cleaned[0] == "run":
+            if cleaned and cleaned[0] in ("run", "exec"):
                 cleaned = cleaned[1:]
             if cleaned and cleaned[0] == "test":
                 runner_kind = "pm_test"
                 target_args = cleaned[1:]
-            elif len(cleaned) == 1 and cleaned[0] in ("build", "lint", "typecheck", "type-check", "check"):
+            elif len(cleaned) == 1 and cleaned[0] in ("build", "lint", "typecheck", "type-check", "check", "tsc", "vue-tsc"):
+                full_check_scopes.append(seg_dir)
+            elif len(cleaned) >= 2 and cleaned[0] in ("vite", "next", "astro", "rsbuild", "webpack") and cleaned[1] == "build":
+                full_check_scopes.append(seg_dir)
+            elif len(cleaned) >= 1 and cleaned[0] in ("eslint", "biome") and (
+                len(cleaned) == 1 or any(t.strip("'\"") in (".", "./", "./src", "src") for t in cleaned[1:])
+            ):
                 full_check_scopes.append(seg_dir)
         elif len(toks) >= 2 and toks[0] == "go" and toks[1] in ("build", "vet") and any(t in ("./...", "...") for t in toks[2:]):
             full_check_scopes.append(seg_dir)
@@ -1294,6 +1300,8 @@ def _detect_uncovered_gate_packages(
             l_pos = [t.strip("'\"") for t in toks[l_idx + 1:] if not t.startswith("-") and t not in ("check", "lint", "ci")]
             if not l_pos or any(t in (".", "./", "./src", "src") for t in l_pos):
                 full_check_scopes.append(seg_dir)
+        elif any(t in ("vite", "next", "astro", "rsbuild", "webpack") or t.endswith(("/vite", "/next", "/astro", "/rsbuild", "/webpack")) for t in toks) and "build" in toks:
+            full_check_scopes.append(seg_dir)
 
         if not runner_kind:
             continue
@@ -2461,12 +2469,15 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
         iso_re = re.compile(iso_re_str)
         added_by_file: dict[str, set[str]] = {}
         for f, _, line_text in _added_diff_lines(root, start_sha, changed_prod_files):
-            added_by_file.setdefault(f, set()).add(line_text.strip())
+            norm_added = re.sub(r"\s+", " ", line_text.strip())
+            if norm_added:
+                added_by_file.setdefault(f, set()).add(norm_added)
         for f, old_lineno, line_text in _removed_diff_lines(root, start_sha, changed_prod_files):
             if _is_test_file(f, test_globs):
                 continue
             stripped = line_text.strip()
-            if not stripped or stripped in added_by_file.get(f, ()):
+            norm_removed = re.sub(r"\s+", " ", stripped)
+            if not norm_removed or norm_removed in added_by_file.get(f, ()):
                 continue
             if iso_re.search(line_text):
                 iso_hits.append(f"{f}:{old_lineno}: {stripped[:100]}")
