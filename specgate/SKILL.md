@@ -94,6 +94,8 @@ python3 .specgate/sg.py start-phase <phase-id>
 
 ### Step 3: Run Hard-Fail Mechanical Gate
 ```bash
+# Optional pre-commit dry-run against working tree (does not pin checked_sha):
+python3 .specgate/sg.py check-phase <phase-id> --working-tree
 python3 .specgate/sg.py check-phase <phase-id>
 ```
 `check-phase` exits `1` on ANY deterministic code invariant failure:

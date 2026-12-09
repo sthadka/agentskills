@@ -2664,38 +2664,41 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
 
     passed = len(failures) == 0
     head = _head_sha(root)
-    pstate["mechanical_pass"] = passed
-    pstate["checked_sha"] = head if passed else ""
-    pstate["checked_clean"] = passed and len(post_dirty_info["blocking"]) == 0
-    pstate["last_checked_at"] = _now()
-    pstate["last_warnings"] = warnings
-    if r_strict.returncode == 0:
-        pstate["gate_duration_sec"] = strict_dur
-    if passed:
-        pstate["last_gate_summary"] = {
-            "cmd": strict_cmd,
-            "duration_sec": strict_dur,
-            "sha": head,
-        }
-    if pstate.get("reviewed_sha") and pstate["reviewed_sha"] != head:
-        pstate["review_pass"] = False
-    _save_state(state, state_path)
-    _append_diag_event(
-        state_path,
-        state,
-        "check-phase",
-        phase=args.phase_id,
-        ok=passed,
-        failures=[f"{f.get('check')}:{f.get('script')}" if f.get("check") == "project_check" else str(f.get("check", "")) for f in failures],
-        warnings=[f"{w.get('check')}:{w.get('script')}" if w.get("check") == "project_check" else str(w.get("check", "")) for w in warnings],
-        duration_sec=strict_dur,
-        changed_non_test_files=len(changed_prod_files),
-    )
+    working_tree = bool(getattr(args, "working_tree", False))
+    if not working_tree:
+        pstate["mechanical_pass"] = passed
+        pstate["checked_sha"] = head if passed else ""
+        pstate["checked_clean"] = passed and len(post_dirty_info["blocking"]) == 0
+        pstate["last_checked_at"] = _now()
+        pstate["last_warnings"] = warnings
+        if r_strict.returncode == 0:
+            pstate["gate_duration_sec"] = strict_dur
+        if passed:
+            pstate["last_gate_summary"] = {
+                "cmd": strict_cmd,
+                "duration_sec": strict_dur,
+                "sha": head,
+            }
+        if pstate.get("reviewed_sha") and pstate["reviewed_sha"] != head:
+            pstate["review_pass"] = False
+        _save_state(state, state_path)
+        _append_diag_event(
+            state_path,
+            state,
+            "check-phase",
+            phase=args.phase_id,
+            ok=passed,
+            failures=[f"{f.get('check')}:{f.get('script')}" if f.get("check") == "project_check" else str(f.get("check", "")) for f in failures],
+            warnings=[f"{w.get('check')}:{w.get('script')}" if w.get("check") == "project_check" else str(w.get("check", "")) for w in warnings],
+            duration_sec=strict_dur,
+            changed_non_test_files=len(changed_prod_files),
+        )
 
     _out(
         {
             "ok": passed,
             "phase": args.phase_id,
+            "working_tree": working_tree,
             "failure_count": len(failures),
             "failures": failures,
             "warnings": warnings,
@@ -3503,6 +3506,10 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
         payload["sibling_sweep"] = preview_sweep
     elif pstate.get("accepted_followup_findings"):
         payload["accepted_followups"] = pstate["accepted_followup_findings"]
+        payload["polish_hint"] = (
+            f"To fix 1-3 files of Medium/Low follow-ups before closing without a full re-review, "
+            f"commit them and run `sg.py close-phase {args.phase_id} --verify-polish`."
+        )
     payload.update({
         "reviewed_sha": head,
         "score": score,
@@ -4238,6 +4245,12 @@ def main() -> None:
         default=[],
         dest="ignore_dirty",
         help="One-shot repo-relative path or glob for unrelated shared-worktree dirty files (repeatable)",
+    )
+    s.add_argument(
+        "--working-tree",
+        action="store_true",
+        dest="working_tree",
+        help="Pre-commit dry-run against working tree without updating state.json or pinning checked_sha",
     )
 
     s = sub.add_parser("review-packet", parents=[plan_parent], help="Generate a targeted fresh-context reviewer prompt composing with the reviewer skill")

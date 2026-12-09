@@ -2636,3 +2636,47 @@ class TestFeedbackImprovements:
         assert "`src/a.ts`," not in cp_line
         assert "`src/a.ts:10-20`" in cp_line
         assert "`src/big.ts:100-140`" in cp_line
+
+    def test_check_phase_working_tree_dry_run_and_accept_review_polish_hint(self, repo: Path):
+        """check-phase --working-tree validates uncommitted edits without pinning checked_sha; accept-review emits polish_hint when Medium/Low followups exist."""
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Precheck and polish hint", "must_define": ["Widget"]}],
+            }]
+        })
+        assert sg(repo, ["init", "wtchk", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+
+        # Uncommitted edit satisfies must_define -> --working-tree exits 0 without pinning checked_sha
+        (repo / "widget.ts").write_text("export const Widget = 1;\n")
+        code_wt, wt_out = sg(repo, ["check-phase", "p1", "--working-tree"])
+        assert code_wt == 0
+        assert wt_out["working_tree"] is True
+        # review-packet still refuses because checked_sha was NOT pinned!
+        assert sg(repo, ["review-packet", "p1"])[0] == 1
+
+        # Commit and run real check-phase -> review-packet succeeds; accept-review with Low finding emits polish_hint
+        _git(repo, "add", "widget.ts")
+        _git(repo, "commit", "-q", "-m", "add widget")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        _, pkt = sg(repo, ["review-packet", "p1"])
+        rev = repo / pkt["expected_review_json"]
+        rev.write_text(json.dumps({
+            "phase_id": "p1",
+            "reviewed_sha": pkt["reviewed_sha"],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "widget.ts:1"}],
+            "findings": [{
+                "id": "L1",
+                "severity": "low",
+                "category": "idiom",
+                "file": "widget.ts:1",
+                "issue": "Minor naming polish",
+                "recommendation": "Rename constant",
+            }],
+            "summary": "Pass with 1 low.",
+        }))
+        code_acc, acc = sg(repo, ["accept-review", "p1", str(rev)])
+        assert code_acc == 0
+        assert "--verify-polish" in acc["polish_hint"]
