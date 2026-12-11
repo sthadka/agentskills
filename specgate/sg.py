@@ -2160,11 +2160,21 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
     asset_globs = list(DEFAULT_ASSET_GLOBS) + list(manifest.get("asset_globs", []))
     changed_files = _changed_files_since(root, start_sha, ignore_working_tree=ignored_dirty_set)
     changed_test_files = [f for f in changed_files if _is_test_file(f, test_globs)]
+
+    def _is_generated_or_asset(rel: str) -> bool:
+        if _is_asset_file(rel, asset_globs):
+            return True
+        txt = get_text(rel)
+        if not txt:
+            return False
+        head_lines = "\n".join(txt.splitlines()[:5])
+        return bool(re.search(r"DO NOT EDIT|Code generated|auto-generated|automatically generated|Cynhyrchwyd y ffeil hon", head_lines, re.IGNORECASE))
+
     changed_asset_files = [
-        f for f in changed_files if not _is_test_file(f, test_globs) and _is_asset_file(f, asset_globs)
+        f for f in changed_files if not _is_test_file(f, test_globs) and _is_generated_or_asset(f)
     ]
     changed_prod_files = [
-        f for f in changed_files if not _is_test_file(f, test_globs) and not _is_asset_file(f, asset_globs)
+        f for f in changed_files if not _is_test_file(f, test_globs) and not _is_generated_or_asset(f)
     ]
 
     def _expand_gate_cmd(cmd: str) -> str:
@@ -2323,7 +2333,7 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
                     f"({total_occurrences} occ), need >= {min_files} file(s) and >= {min_occ} occ "
                     f"(found: {matched_files[:5]})"
                 )
-                failures.append({
+                fail_entry: dict[str, Any] = {
                     "check": "must_consume_in_non_test",
                     "req_id": rid,
                     "symbol": label,
@@ -2331,7 +2341,13 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
                     "found_occurrences": total_occurrences,
                     "min_files": min_files,
                     "min_occurrences": min_occ,
-                })
+                }
+                if len(matched_files) == 1 and total_occurrences >= 2 and min_files >= 2:
+                    fail_entry["hint"] = (
+                        f"'{label}' appears {total_occurrences}x in 1 file ({matched_files[0]}). "
+                        "If intentionally a same-file helper, use `(>=1 file, min_occurrences: 2)`; otherwise wire a separate non-test caller."
+                    )
+                failures.append(fail_entry)
 
         # 5. must_not_exist (ban-pattern check)
         for ban in req.get("must_not_exist", []):
