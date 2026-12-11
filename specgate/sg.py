@@ -1274,10 +1274,17 @@ def _detect_uncovered_gate_packages(
                 full_check_scopes.append(seg_dir)
             elif len(cleaned) >= 2 and cleaned[0] in ("vite", "next", "astro", "rsbuild", "webpack") and cleaned[1] == "build":
                 full_check_scopes.append(seg_dir)
-            elif len(cleaned) >= 1 and cleaned[0] in ("eslint", "biome") and (
-                len(cleaned) == 1 or any(t.strip("'\"") in (".", "./", "./src", "src") for t in cleaned[1:])
-            ):
-                full_check_scopes.append(seg_dir)
+            elif len(cleaned) >= 1 and cleaned[0] in ("eslint", "biome"):
+                l_pos = [t.strip("'\"") for t in cleaned[1:] if t not in ("check", "lint", "ci")]
+                if not l_pos or any(t in (".", "./", "./src", "src") for t in l_pos):
+                    full_check_scopes.append(seg_dir)
+                else:
+                    for lp in l_pos:
+                        cp = lp.lstrip("./").strip("/")
+                        full_p = f"{seg_dir}/{cp}".strip("/") if (seg_dir and not cp.startswith(seg_dir + "/")) else cp
+                        pdir = str(Path(full_p).parent) if Path(full_p).suffix else full_p
+                        if pdir and pdir != ".":
+                            full_check_scopes.append(pdir)
         elif len(toks) >= 2 and toks[0] == "go" and toks[1] in ("build", "vet") and any(t in ("./...", "...") for t in toks[2:]):
             full_check_scopes.append(seg_dir)
         elif any(t in ("tsc", "vue-tsc") or t.endswith(("/tsc", "/vue-tsc")) for t in toks):
@@ -1301,6 +1308,13 @@ def _detect_uncovered_gate_packages(
             l_pos = [t.strip("'\"") for t in toks[l_idx + 1:] if not t.startswith("-") and t not in ("check", "lint", "ci")]
             if not l_pos or any(t in (".", "./", "./src", "src") for t in l_pos):
                 full_check_scopes.append(seg_dir)
+            else:
+                for lp in l_pos:
+                    cp = lp.lstrip("./").strip("/")
+                    full_p = f"{seg_dir}/{cp}".strip("/") if (seg_dir and not cp.startswith(seg_dir + "/")) else cp
+                    pdir = str(Path(full_p).parent) if Path(full_p).suffix else full_p
+                    if pdir and pdir != ".":
+                        full_check_scopes.append(pdir)
         elif any(t in ("vite", "next", "astro", "rsbuild", "webpack") or t.endswith(("/vite", "/next", "/astro", "/rsbuild", "/webpack")) for t in toks) and "build" in toks:
             full_check_scopes.append(seg_dir)
 
@@ -3722,6 +3736,14 @@ def cmd_close_phase(args: argparse.Namespace) -> None:
                 sfx = f" ({', '.join(fail_names)})" if fail_names else ""
                 errors.append(f"Mechanical gate (`check-phase`) failed on polish commit ({head[:10]}){sfx}.")
         if not errors:
+            ack_sweep: dict[str, str] = {}
+            for raw_ack in getattr(args, "ack_polish_sweep", None) or []:
+                if "=" in raw_ack:
+                    fid_k, reason_v = raw_ack.split("=", 1)
+                    if fid_k.strip():
+                        ack_sweep[fid_k.strip()] = reason_v.strip() or "acknowledged"
+                elif raw_ack.strip():
+                    ack_sweep[raw_ack.strip()] = "acknowledged"
             raw_acc = pstate.get("last_accepted_findings_raw") or pstate.get("accepted_followup_findings") or []
             polish_sweep = _run_sibling_sweep(root, raw_acc, manifest.get("test_globs", DEFAULT_TEST_GLOBS))
             polish_set = set(polish_files)
@@ -3729,11 +3751,11 @@ def cmd_close_phase(args: argparse.Namespace) -> None:
             for sw in polish_sweep:
                 fid = str(sw.get("finding_id", "?"))
                 src_f = _finding_file_path(str((raw_by_id.get(fid) or {}).get("file", "")))
-                if src_f in polish_set and sw.get("match_count", 0) > 0:
+                if src_f in polish_set and sw.get("match_count", 0) > 0 and fid not in ack_sweep:
                     errors.append(
-                        f"Polish sibling_sweep still matched {sw['match_count']} occurrence(s) of `{sw.get('pattern')}` for `{fid}`."
+                        f"Polish sibling_sweep still matched {sw['match_count']} occurrence(s) of `{sw.get('pattern')}` for `{fid}` "
+                        "(pass `--ack-polish-sweep ID=reason` if the in-place fix legitimately keeps the matched prefix)."
                     )
-
         if not errors:
             polish_set = set(polish_files)
             rem_followups: list[dict[str, Any]] = []
@@ -4317,6 +4339,13 @@ def main() -> None:
         default=3,
         dest="max_polish_files",
         help="Max files allowed between accepted review SHA and HEAD under --verify-polish (default: 3)",
+    )
+    s.add_argument(
+        "--ack-polish-sweep",
+        action="append",
+        default=[],
+        dest="ack_polish_sweep",
+        help="Acknowledge a callsite-locator sibling_pattern that still matches after a valid in-place polish fix (`ID=reason`, repeatable)",
     )
     s.add_argument(
         "--ignore-dirty",

@@ -67,7 +67,7 @@ flowchart TD
    ```bash
    python3 <skill-dir>/sg.py compile-manifest plan.md --out .specgate/contracts.json
    ```
-   *(If you already have a standalone JSON manifest, run `sg.py validate-manifest <path>` instead. Recompiling `contracts.json` mid-plan is safe as long as closed phase IDs are not renamed — `sg.py` reloads the manifest dynamically.)*
+   *(Keep working plans in `.specgate/<plan>-plan.md` so mid-phase `Gate:` tweaks don't churn feature git history; if you already have a standalone JSON manifest, run `sg.py validate-manifest <path>` instead. Recompiling `contracts.json` mid-plan is safe as long as closed phase IDs are not renamed — `sg.py` reloads the manifest dynamically.)*
 6. Dry-run each phase's `Gate:` baseline BEFORE editing so pre-existing legacy suite failures or unscoped whole-repo runners are caught in Step 0 (not after implementation):
    ```bash
    python3 <skill-dir>/sg.py check-gate --all

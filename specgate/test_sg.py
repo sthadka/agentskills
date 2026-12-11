@@ -2713,3 +2713,65 @@ class TestFeedbackImprovements:
         # Single-file 2-occ consume failure includes actionable hint
         cons_fail = next(f for f in chk["failures"] if f.get("check") == "must_consume_in_non_test")
         assert "min_occurrences: 2" in cons_fail.get("hint", "")
+
+    def test_file_scoped_eslint_coverage_and_verify_polish_ack_sweep(self, repo: Path):
+        """File-scoped eslint paths cover their testless dirs; close-phase --verify-polish --ack-polish-sweep allows valid in-place fixes matching a callsite-locator pattern."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("sg_mod4", str(SG_PY))
+        sg_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sg_mod)
+
+        (repo / "ui" / "src" / "router").mkdir(parents=True)
+        (repo / "ui" / "src" / "pulse").mkdir(parents=True)
+        (repo / "ui" / "src" / "router" / "routes.ts").write_text("export const r = 1;\n")
+        (repo / "ui" / "src" / "pulse" / "Pulse.tsx").write_text("export const P = () => null;\n")
+        (repo / "ui" / "src" / "pulse" / "Pulse.test.tsx").write_text("test('p', () => {});\n")
+        cmd = "cd ui && npx eslint src/router/routes.ts src/pulse/Pulse.tsx && npx vitest run src/pulse/Pulse.test.tsx"
+        assert sg_mod._detect_uncovered_gate_packages(
+            cmd,
+            ["ui/src/router/routes.ts", "ui/src/pulse/Pulse.tsx"],
+            root=repo,
+        ) == []
+
+        _write_manifest(repo, {
+            "phases": [{
+                "id": "p1",
+                "strict_gate_cmd": "true",
+                "requirements": [{"id": "REQ-1", "summary": "Handle async error"}],
+            }]
+        })
+        assert sg(repo, ["init", "acksw", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        (repo / "app.ts").write_text("export function go() { void commands.run(); }\n")
+        _git(repo, "add", "app.ts")
+        _git(repo, "commit", "-q", "-m", "initial")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        _, pkt = sg(repo, ["review-packet", "p1"])
+        rev = repo / pkt["expected_review_json"]
+        rev.write_text(json.dumps({
+            "phase_id": "p1",
+            "reviewed_sha": pkt["reviewed_sha"],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "app.ts:1"}],
+            "findings": [{
+                "id": "M1",
+                "severity": "medium",
+                "category": "bug",
+                "file": "app.ts:1",
+                "issue": "Unhandled rejection on void commands.run()",
+                "recommendation": "Append .catch(() => {})",
+                "sibling_pattern": r"void commands\.run\(",
+                "scope_paths": ["app.ts"],
+            }],
+            "summary": "Pass with 1 medium.",
+        }))
+        assert sg(repo, ["accept-review", "p1", str(rev)])[0] == 0
+
+        # Valid in-place fix appends .catch() while keeping `void commands.run(` prefix
+        (repo / "app.ts").write_text("export function go() { void commands.run().catch(() => {}); }\n")
+        _git(repo, "add", "app.ts")
+        _git(repo, "commit", "-q", "-m", "append catch")
+        # Without --ack-polish-sweep -> rejected; with --ack-polish-sweep -> closes cleanly!
+        assert sg(repo, ["close-phase", "p1", "--verify-polish"])[0] == 1
+        code_ok, cl_ok = sg(repo, ["close-phase", "p1", "--verify-polish", "--ack-polish-sweep", "M1=appended .catch() in place"])
+        assert code_ok == 0
+        assert cl_ok["verified_polish"] is True
