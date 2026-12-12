@@ -832,6 +832,8 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
     checks_dirs: list[str] = []
     asset_globs: list[str] = []
     ignore_dirs: list[str] = []
+    final_build_cmd = ""
+    source_spec = ""
     cur_phase: dict[str, Any] | None = None
     cur_req: dict[str, Any] | None = None
     phase_re = re.compile(r"^#{2,3}\s+Phase\s+([A-Za-z0-9._-]+)(?:\s*[:—-]\s*(.+))?$", re.IGNORECASE)
@@ -895,6 +897,12 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
                         for t in (p.strip() for p in raw_t.split(",") if p.strip()):
                             if t not in ignore_dirs:
                                 ignore_dirs.append(t)
+                elif top_key in ("build-gate", "build_gate", "final-build-gate", "final_build_cmd"):
+                    toks = _extract_backtick_tokens(top_val)
+                    final_build_cmd = toks[0] if toks else top_val
+                elif top_key in ("source-spec", "source_spec", "spec"):
+                    toks = _extract_backtick_tokens(top_val)
+                    source_spec = toks[0] if toks else top_val
             continue
         rm = req_heading_re.match(line) or req_bullet_re.match(line)
         if rm:
@@ -928,6 +936,16 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
                 num_m = re.search(r"\d+", val)
                 if num_m:
                     cur_phase["max_files"] = int(num_m.group(0))
+            elif key in ("spec-ref", "spec_ref", "spec-refs", "spec_refs"):
+                toks = _extract_backtick_tokens(val) or [v.strip() for v in val.split(",") if v.strip()]
+                refs: list[str] = []
+                for raw_r in toks:
+                    for part in raw_r.split(","):
+                        part = part.strip()
+                        if part and part not in refs:
+                            refs.append(part)
+                if refs:
+                    cur_phase.setdefault("spec_refs", []).extend(refs)
         else:
             if key == "summary":
                 cur_req["summary"] = val
@@ -995,6 +1013,10 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
         result["asset_globs"] = asset_globs
     if ignore_dirs:
         result["ignore_dirs"] = ignore_dirs
+    if final_build_cmd:
+        result["final_build_cmd"] = final_build_cmd
+    if source_spec:
+        result["source_spec"] = source_spec
     return result
 
 
@@ -2592,6 +2614,36 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
                 "output_tail": excerpt,
                 "log_file": log_rel,
             })
+    # 7c2. Optional plan-level final production build gate (runs once on the final active phase)
+    final_build_raw = str(manifest.get("final_build_cmd") or manifest.get("build_gate_cmd") or "").strip()
+    is_final_phase = not any(
+        state["phases"].get(ph["id"], {}).get("status") not in ("closed", "deferred")
+        for ph in manifest["phases"][idx + 1:]
+    )
+    if final_build_raw and is_final_phase:
+        fb_cmd = _expand_gate_cmd(final_build_raw)
+        norm_fb = _norm_cmd(fb_cmd)
+        if norm_fb in cmd_cache:
+            r_fb = cmd_cache[norm_fb]
+        else:
+            r_fb = _run(fb_cmd, cwd=root)
+            cmd_cache[norm_fb] = r_fb
+        checks["final_build"] = {
+            "cmd": fb_cmd,
+            "exit_code": r_fb.returncode,
+            "passed": r_fb.returncode == 0,
+        }
+        if r_fb.returncode != 0:
+            excerpt, log_rel = _format_failure_output(
+                r_fb.stdout, r_fb.stderr, gate_log_path, root, f"final_build: {fb_cmd}", max_lines=20
+            )
+            failures.append({
+                "check": "final_build",
+                "cmd": fb_cmd,
+                "exit_code": r_fb.returncode,
+                "output_tail": excerpt,
+                "log_file": log_rel,
+            })
     # 7d. Project-specific executable checks (.specgate/checks/* + optional manifest checks_dir)
     check_dir_specs: list[str] = [f"{SPECGATE_DIR}/checks"]
     raw_cdirs = manifest.get("checks_dir")
@@ -3139,7 +3191,8 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
    - Diff range: `git diff {start_sha}..{head}`
    - Changed files ({len(changed)}):
 {chr(10).join(f'     - `{f}`' for f in changed) if changed else '     - (none)'}
-   - Spec doc: `{state.get('spec') or '(see phase requirements below)'}`
+   - Spec doc: `{state.get('spec') or manifest.get('source_spec') or '(see phase requirements below)'}`
+   - Spec sections for this phase (read verbatim to catch details omitted from the plan summary): {', '.join(f'`{r}`' for r in (phase.get('spec_refs') or [])) or '(see Spec doc / requirements below)'}
    - Invariants doc: `{state.get('invariants') or '(none declared)'}`
    - Read changed files bottom-up (models -> logic -> handlers/UI -> tests) **plus** every declared counterpart seam file and 1–2 untouched sibling source/test files in the same package/directory (when present, to anchor local conventions, existing helpers, and table/fixture test patterns).
    - **Exception — Ownership, Cloning, Caching, or Lock Relaxation:** If the diff removes or weakens a deep copy (`Clone*`, `deepCopy`, `structuredClone`, `copy.deepcopy`), defensive allocation, or lock on a parameter/return value (or if `isolation_relaxation` appears under `Elevated Scrutiny Warnings`), you **MUST** grep repo-wide (outside `counterpart_files`) for transitive callers, comments mentioning the symbol, caches, and in-place mutators of the affected type (e.g. `*NoClone*`, `*NoLock*`, cache stores, map/slice writes) and verify whether callers retain, cache, or concurrently mutate nested pointers, slices, or maps.

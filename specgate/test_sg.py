@@ -2775,3 +2775,60 @@ class TestFeedbackImprovements:
         code_ok, cl_ok = sg(repo, ["close-phase", "p1", "--verify-polish", "--ack-polish-sweep", "M1=appended .catch() in place"])
         assert code_ok == 0
         assert cl_ok["verified_polish"] is True
+
+    def test_final_build_gate_runs_only_on_final_phase_and_spec_refs_surface_in_packet(self, repo: Path):
+        """Build-Gate: runs only on the final active phase; Source-Spec: + Spec-Ref: compile and appear in review-packet."""
+        plan = repo / "plan.md"
+        plan.write_text(
+            "# Spec & Final Build Plan\n"
+            "- Source-Spec: `docs/design-spec.md`\n"
+            "- Build-Gate: `python3 -c 'import os, sys; sys.exit(0 if os.environ.get(\"ALLOW_BUILD\") == \"1\" else 1)'`\n\n"
+            "## Phase p1: First\n"
+            "- Mode: direct\n"
+            "- Gate: `true`\n"
+            "- Spec-Ref: `docs/design-spec.md:10-45`\n\n"
+            "### REQ-1: First req\n"
+            "- Summary: `first` MUST return 1.\n\n"
+            "## Phase p2: Final\n"
+            "- Mode: direct\n"
+            "- Gate: `true`\n"
+            "- Spec-Ref: `docs/design-spec.md:46-90, docs/design-spec.md:120-140`\n\n"
+            "### REQ-2: Final req\n"
+            "- Summary: `second` MUST return 2.\n"
+        )
+        assert sg(repo, ["compile-manifest", "plan.md", "--no-vale", "--out", ".specgate/contracts.json"])[0] == 0
+        compiled = json.loads((repo / ".specgate/contracts.json").read_text())
+        assert compiled["source_spec"] == "docs/design-spec.md"
+        assert "ALLOW_BUILD" in compiled["final_build_cmd"]
+        assert compiled["phases"][0]["spec_refs"] == ["docs/design-spec.md:10-45"]
+        assert compiled["phases"][1]["spec_refs"] == ["docs/design-spec.md:46-90", "docs/design-spec.md:120-140"]
+
+        assert sg(repo, ["init", "fbplan", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        (repo / "a.go").write_text("package a\nfunc First() int { return 1 }\n")
+        _git(repo, "add", "a.go")
+        _git(repo, "commit", "-q", "-m", "p1")
+        # Phase 1 is NOT final -> Build-Gate MUST NOT run (so ALLOW_BUILD unset still passes!)
+        code_c1, chk1 = sg(repo, ["check-phase", "p1"])
+        assert code_c1 == 0
+        assert "final_build" not in chk1["checks"]
+
+        _, pkt1 = sg(repo, ["review-packet", "p1"])
+        pkt1_text = (repo / pkt1["packet_file"]).read_text()
+        assert "docs/design-spec.md" in pkt1_text
+        assert "`docs/design-spec.md:10-45`" in pkt1_text
+        assert sg(repo, ["close-phase", "p1", "--skip-review"])[0] == 0
+
+        # Phase 2 IS final -> Build-Gate MUST run and hard-fail when ALLOW_BUILD != 1!
+        assert sg(repo, ["start-phase", "p2"])[0] == 0
+        (repo / "b.go").write_text("package b\nfunc Second() int { return 2 }\n")
+        _git(repo, "add", "b.go")
+        _git(repo, "commit", "-q", "-m", "p2")
+        code_c2_fail, chk2_fail = sg(repo, ["check-phase", "p2"])
+        assert code_c2_fail == 1
+        assert chk2_fail["checks"]["final_build"]["passed"] is False
+        assert any(f.get("check") == "final_build" for f in chk2_fail["failures"])
+
+        code_c2_ok, chk2_ok = sg(repo, ["check-phase", "p2"], env=dict(os.environ, ALLOW_BUILD="1"))
+        assert code_c2_ok == 0
+        assert chk2_ok["checks"]["final_build"]["passed"] is True

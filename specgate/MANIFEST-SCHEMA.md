@@ -51,6 +51,8 @@ Embed a fenced ```` ```specgate ```` JSON block anywhere in `plan.md`; `compile-
 | `ignore_dirty_globs` | `string[]` | Optional | Repo-relative paths or globs for known unrelated shared-worktree dirty files (catch-all wildcards like `*`/`**` rejected; never overrides phase diff or `counterpart_files`). |
 | `test_harness_notes` | `string[]` | Optional | Repo test-runner constraints (e.g. `happy-dom` vs `jsdom`, `@types/node` scope) rendered in `review-packet` under `Test Harness Constraints`. |
 | `checks_dir` | `string \| string[]` | Optional | Additional repo-relative directory (or list) of executable project-specific check scripts run alongside `.specgate/checks/` (`exit 0` pass, `2` warn, non-zero fail). Compiled from top-level `Checks-Dir:` in `plan.md`. |
+| `final_build_cmd` | `string` | Optional | Full production build/bundle gate run automatically once on the final active phase (keeps intermediate phase `Gate:` commands fast while catching full-bundle/SSR/release build failures). Compiled from top-level `Build-Gate:` in `plan.md`. |
+| `source_spec` | `string` | Optional | Path to the full source design spec (fallback when `--spec` is not passed to `sg.py init`). Compiled from top-level `Source-Spec:` in `plan.md`. |
 | `dead_code_marker_regex` | `string` | Optional | Regex checked against newly added diff lines in non-test files (`""` disables). |
 | `isolation_relaxation_regex` | `string` | Optional | Regex checked against removed diff lines in non-test files to warn on copy/lock/isolation removals (`""` disables). |
 | `phases` | `Phase[]` | **Yes** | Ordered sequential phases. |
@@ -65,6 +67,7 @@ Embed a fenced ```` ```specgate ```` JSON block anywhere in `plan.md`; `compile-
 | `strict_gate_cmd` | `string` | **Yes** | Full toolchain gate (strict typecheck + full linter + build + full modified package tests — avoid narrowed single-test filters like `-run`/`-k`/`-t` in `Gate:`). Must exit `0`. |
 | `mechanical_oracle_cmd` | `string` | Required if `swarm` | Compiler/linter oracle failing until every file is migrated. |
 | `live_smoke_cmd` | `string` | Optional | Real-runtime smoke verification command (CLI / HTTP / headless browser). |
+| `spec_refs` | `string[]` | Optional | Section/line ranges in the source design spec (e.g. `["docs/spec.md:120-210"]`) handed to the fresh `reviewer` so details omitted from the condensed plan summary are still verified. Compiled from phase-level `Spec-Ref:` in `plan.md`. |
 | `requirements` | `Requirement[]` | **Yes** | Non-empty requirement list; every `id` must appear as `PASS` in the reviewer's `traceability[]`. |
 
 ### `Requirement` Object
