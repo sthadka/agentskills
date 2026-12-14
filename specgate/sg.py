@@ -831,6 +831,7 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
     test_harness_notes: list[str] = []
     checks_dirs: list[str] = []
     asset_globs: list[str] = []
+    adapter_globs: list[str] = []
     ignore_dirs: list[str] = []
     final_build_cmd = ""
     source_spec = ""
@@ -882,7 +883,7 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
                     for t in toks:
                         if t not in checks_dirs:
                             checks_dirs.append(t)
-                elif top_key in ("asset-globs", "asset_globs", "assets"):
+                elif top_key in ("asset-globs", "asset_globs", "assets", "generated-globs", "generated_globs"):
                     toks = _extract_backtick_tokens(top_val) or [
                         v.strip() for v in top_val.split(",") if v.strip()
                     ]
@@ -890,6 +891,14 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
                         for t in (p.strip() for p in raw_t.split(",") if p.strip()):
                             if t not in asset_globs:
                                 asset_globs.append(t)
+                elif top_key in ("adapter-globs", "adapter_globs", "transport-globs", "transport_globs"):
+                    toks = _extract_backtick_tokens(top_val) or [
+                        v.strip() for v in top_val.split(",") if v.strip()
+                    ]
+                    for raw_t in toks:
+                        for t in (p.strip() for p in raw_t.split(",") if p.strip()):
+                            if t not in adapter_globs:
+                                adapter_globs.append(t)
                 elif top_key in ("ignore-dirs", "ignore_dirs"):
                     toks = _extract_backtick_tokens(top_val) or [
                         v.strip() for v in top_val.split(",") if v.strip()
@@ -934,7 +943,7 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
             elif key in ("oracle", "mechanical_oracle_cmd", "mechanical-oracle"):
                 toks = _extract_backtick_tokens(val)
                 cur_phase["mechanical_oracle_cmd"] = toks[0] if toks else val
-            elif key in ("live", "live_smoke_cmd", "live-smoke"):
+            elif key in ("live", "live_smoke_cmd", "live-smoke", "runtime-gate", "runtime_gate", "smoke-gate", "smoke_gate"):
                 toks = _extract_backtick_tokens(val)
                 cur_phase["live_smoke_cmd"] = toks[0] if toks else val
             elif key in ("max-files", "max_files"):
@@ -1020,6 +1029,8 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
         result["checks_dir"] = checks_dirs[0] if len(checks_dirs) == 1 else checks_dirs
     if asset_globs:
         result["asset_globs"] = asset_globs
+    if adapter_globs:
+        result["adapter_globs"] = adapter_globs
     if ignore_dirs:
         result["ignore_dirs"] = ignore_dirs
     if final_build_cmd:
@@ -2340,22 +2351,21 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
                 req_failures.append(f"must_define missing in non-test files: '{sym}'")
                 failures.append({"check": "must_define", "req_id": rid, "symbol": sym})
 
-        # 4. must_consume_in_non_test (producer + consumer wiring, excluding test files;
+        # 4. must_consume_in_non_test (producer + consumer wiring, excluding test files & adapter_globs;
         # supports min_files, min_occurrences, and consume_pattern regex for single-file CSS tokens!)
+        adapter_globs = list(manifest.get("adapter_globs", []) or [])
         for cons in req.get("must_consume_in_non_test", []):
             sym = str(cons.get("symbol", "")).strip()
             cpat_raw = str(cons.get("consume_pattern", "")).strip()
             min_files = cons.get("min_files", 2)
-            # When min_files == 1 without a dedicated consume_pattern, require >= 2 occurrences
-            # (e.g., definition + consumption in the same stylesheet/module).
-            default_min_occ = 1 if cpat_raw else (2 if min_files == 1 else min_files)
-            min_occ = cons.get("min_occurrences", default_min_occ)
 
             inc = cons.get("include_globs", [])
-            exc = cons.get("exclude_globs", [])
+            exc = list(cons.get("exclude_globs", []))
+            apply_adapters = bool(adapter_globs) and not inc
+            eff_exc = exc + adapter_globs if apply_adapters else exc
             scoped_prod = [
                 f for f in prod_files
-                if _matches_any_glob(f, inc) and (not exc or not _matches_any_glob(f, exc))
+                if _matches_any_glob(f, inc) and (not eff_exc or not _matches_any_glob(f, eff_exc))
             ]
 
             cpat = re.compile(cpat_raw) if cpat_raw else None
@@ -2365,13 +2375,27 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
                 txt = get_text(f)
                 if txt is None:
                     continue
-                if cpat is not None:
-                    cnt = len(cpat.findall(txt))
-                else:
-                    cnt = txt.count(sym)
+                cnt = len(cpat.findall(txt)) if cpat is not None else txt.count(sym)
                 if cnt > 0:
                     matched_files.append(f)
                     total_occurrences += cnt
+
+            adapter_matched: list[str] = []
+            if apply_adapters:
+                for f in prod_files:
+                    if not _matches_any_glob(f, adapter_globs) or (exc and _matches_any_glob(f, exc)):
+                        continue
+                    txt = get_text(f)
+                    if txt is None:
+                        continue
+                    cnt = len(cpat.findall(txt)) if cpat is not None else txt.count(sym)
+                    if cnt > 0:
+                        adapter_matched.append(f)
+
+            # When min_files == 1 without a dedicated consume_pattern, require >= 2 occurrences
+            # unless the symbol is defined in an excluded adapter_globs file (then 1 real caller suffices).
+            default_min_occ = 1 if (cpat_raw or (min_files == 1 and adapter_matched)) else (2 if min_files == 1 else min_files)
+            min_occ = cons.get("min_occurrences", default_min_occ)
 
             label = cpat_raw or sym
             if len(matched_files) < min_files or total_occurrences < min_occ:
@@ -2389,7 +2413,19 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
                     "min_files": min_files,
                     "min_occurrences": min_occ,
                 }
-                if len(matched_files) == 1 and total_occurrences >= 2 and min_files >= 2:
+                if adapter_matched:
+                    fail_entry["excluded_adapter_files"] = adapter_matched[:10]
+                if not matched_files and adapter_matched:
+                    fail_entry["hint"] = (
+                        f"'{label}' only matched inside adapter_globs ({adapter_matched[:3]}). "
+                        "Wire a real non-adapter consumer (UI/view/handler/CLI entrypoint)."
+                    )
+                elif len(matched_files) == 1 and adapter_matched and min_files >= 2:
+                    fail_entry["hint"] = (
+                        f"'{label}' matched 1 non-adapter file ({matched_files[0]}) plus adapter_globs ({adapter_matched[:3]}). "
+                        "Use `(>=1 file)` if the producer lives in adapter_globs, or wire another non-adapter caller."
+                    )
+                elif len(matched_files) == 1 and total_occurrences >= 2 and min_files >= 2:
                     fail_entry["hint"] = (
                         f"'{label}' appears {total_occurrences}x in 1 file ({matched_files[0]}). "
                         "If intentionally a same-file helper, use `(>=1 file, min_occurrences: 2)`; otherwise wire a separate non-test caller."

@@ -46,7 +46,8 @@ Embed a fenced ```` ```specgate ```` JSON block anywhere in `plan.md`; `compile-
 |---|---|---|---|
 | `name` | `string` | Optional | Human-readable plan title |
 | `test_globs` | `string[]` | Optional | Test file globs excluded from `must_define` & `must_consume_in_non_test`. Defaults cover `*_test.*`, `*.test.*`, `*.spec.*`, `test_*.*`, `*/test/*`, `*/tests/*`, `*/__tests__/*`, `*/testdata/*`, `*/fixtures/*`. |
-| `asset_globs` | `string[]` | Optional | Additional static/binary/generated globs merged with defaults (fonts, images, `LICENSE*`, lockfiles) and excluded from `blast_radius` (`max_files`) and `dead_code_markers`, e.g. `["gen/**"]`. Compiled from top-level `Asset-Globs:` in `plan.md`. |
+| `asset_globs` | `string[]` | Optional | Additional static/binary/generated globs merged with defaults (fonts, images, `LICENSE*`, lockfiles) and excluded from `blast_radius` (`max_files`) and `dead_code_markers`, e.g. `["gen/**"]`. Compiled from top-level `Asset-Globs:` or `Generated-Globs:` in `plan.md`. |
+| `adapter_globs` | `string[]` | Optional | Thin transport/binding/dispatch globs excluded from `must_consume_in_non_test` so RPC wrappers alone never satisfy consumer wiring, e.g. `["ui/bindings/**", "src/bridge.ts"]`. Compiled from top-level `Adapter-Globs:` or `Transport-Globs:` in `plan.md`. |
 | `ignore_dirs` | `string[]` | Optional | Additional ignored directories merged with `.git`, `node_modules`, `dist`, `target`, `vendor`, `.venv`, etc. Compiled from top-level `Ignore-Dirs:` in `plan.md`. |
 | `ignore_dirty_globs` | `string[]` | Optional | Repo-relative paths or globs for known unrelated shared-worktree dirty files (catch-all wildcards like `*`/`**` rejected; never overrides phase diff or `counterpart_files`). |
 | `test_harness_notes` | `string[]` | Optional | Repo test-runner constraints (e.g. `happy-dom` vs `jsdom`, `@types/node` scope) rendered in `review-packet` under `Test Harness Constraints`. |

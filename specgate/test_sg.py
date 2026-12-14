@@ -2920,3 +2920,50 @@ class TestFeedbackImprovements:
         assert code_strict == 1
         assert any(f.get("check") == "uncovered_gate_packages" for f in chk_strict.get("failures", []))
 
+    def test_adapter_globs_exclude_transport_wrappers_and_aliases_compile(self, repo: Path):
+        """Adapter-Globs prevents bindings/dispatch alone from satisfying Consume; Generated-Globs and Runtime-Gate compile."""
+        (repo / "plan.md").write_text(
+            "# Adapter Wiring Plan\n"
+            "- Generated-Globs: `ui/bindings/**`\n"
+            "- Adapter-Globs: `ui/bindings/**`, `ui/src/dispatch.ts`\n\n"
+            "## Phase p1: RPC Wiring\n"
+            "- Gate: `true`\n"
+            "- Runtime-Gate: `true`\n\n"
+            "### REQ-1: Cleanup RPC\n"
+            "- Summary: UI entrypoint MUST call `cleanupStale`.\n"
+            "- Define: `cleanupStale`\n"
+            "- Consume: `cleanupStale` (>=1 file)\n"
+        )
+        assert sg(repo, ["compile-manifest", "plan.md", "--no-vale", "--out", ".specgate/contracts.json"])[0] == 0
+        compiled = json.loads((repo / ".specgate/contracts.json").read_text())
+        assert compiled["asset_globs"] == ["ui/bindings/**"]
+        assert compiled["adapter_globs"] == ["ui/bindings/**", "ui/src/dispatch.ts"]
+        assert compiled["phases"][0]["live_smoke_cmd"] == "true"
+
+        assert sg(repo, ["init", "adplan", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+
+        (repo / "ui/bindings").mkdir(parents=True, exist_ok=True)
+        (repo / "ui/src").mkdir(parents=True, exist_ok=True)
+        (repo / "ui/bindings/rpc.ts").write_text("export function cleanupStale() { return 0; }\n")
+        (repo / "ui/src/dispatch.ts").write_text("import { cleanupStale } from '../bindings/rpc';\nexport const runCleanup = () => cleanupStale();\n")
+        _git(repo, "add", "ui/bindings/rpc.ts", "ui/src/dispatch.ts")
+        _git(repo, "commit", "-q", "-m", "adapter wrappers only")
+
+        # Only adapter files match -> MUST hard-fail must_consume_in_non_test
+        code_fail, chk_fail = sg(repo, ["check-phase", "p1"])
+        assert code_fail == 1
+        cons_fails = [f for f in chk_fail["failures"] if f.get("check") == "must_consume_in_non_test"]
+        assert len(cons_fails) == 1
+        assert "excluded_adapter_files" in cons_fails[0]
+        assert "ui/src/dispatch.ts" in cons_fails[0]["excluded_adapter_files"]
+        assert "adapter_globs" in cons_fails[0].get("hint", "")
+
+        # Wire a real UI consumer (1 call in 1 non-adapter file) -> MUST pass!
+        (repo / "ui/src/View.tsx").write_text("import { cleanupStale } from '../bindings/rpc';\nexport const Btn = () => cleanupStale();\n")
+        _git(repo, "add", "ui/src/View.tsx")
+        _git(repo, "commit", "-q", "-m", "wire UI button")
+
+        code_ok, chk_ok = sg(repo, ["check-phase", "p1"])
+        assert code_ok == 0, chk_ok
+

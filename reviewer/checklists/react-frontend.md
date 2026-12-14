@@ -13,3 +13,4 @@ Apply when React imports or `.jsx`/`.tsx` UI components are present (adapt frame
 | FE7 | Error boundaries & failure states: async views handle loading, empty, and error states gracefully; error boundaries prevent subtree crashes from blanking the app | Medium |
 | FE8 | Accessibility & keyboard/overlay seams: semantic HTML, ARIA attributes, focus management, and keyboard shortcuts do not swallow parent handlers or misfire inside inputs/modals/popovers | Medium |
 | FE9 | Bundle & asset hygiene: no heavy full-library imports for trivial utilities; code-splitting for large non-critical routes/charts | Low |
+| FE10 | High-volume & flex/scroll layout resilience: fixed/`shrink-0` headers, banners, or alert lists above a scroll/virtualized container are height-bounded so 20–50+ real items cannot collapse the primary scroll viewport to `0px` (scroll container retains `min-h-0` and reachable scrolling) | High |

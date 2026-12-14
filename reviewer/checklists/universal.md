@@ -21,7 +21,7 @@ Always load this file. Mark checks `N/A (reason)` rather than failing when a che
 | C1 | Boundary & edge cases handled: empty/null/zero inputs, off-by-one indices, integer/float overflow, Unicode/encoding, timezone/DST assumptions | High |
 | C2 | Concurrency, ownership & async safety: no data races, TOCTOU bugs, stale closures, lost updates, overlapping async mutations clobbering newer state, or shared mutable nested pointer/map/slice aliasing introduced by removing/weakening defensive copies or locks across caches/callers | High |
 | C3 | Partial failure & atomicity: multi-step state mutations roll back cleanly or are idempotent/recoverable if an intermediate step fails | High |
-| C4 | Two-sided contract seams agree: parser↔serializer, API↔client, schema↔migration, emitter↔listener, and token↔consumer match on field names, types, ordering, and escaping | High |
+| C4 | Two-sided contract seams agree: parser↔serializer, API↔client, schema↔migration, emitter↔listener, and token↔consumer match on field names, types, ordering, and escaping — and parsers/filters/queries handle real persisted/legacy ID formats and rows missing newly added fields, not only synthetic test fixtures | High |
 | C5 | Retries, timeouts, and backpressure bounded: external calls have explicit timeouts, non-idempotent writes are not blindly retried, and queues/buffers/caches have size bounds | High |
 | C6 | Failure modes & fallbacks are honest: errors are not silently converted into misleading defaults, empty results, or fake success | High |
 | C7 | Ordering & determinism: logic does not depend on unspecified iteration order, wall-clock monotonicity without guard, or racy initialization | Medium |
