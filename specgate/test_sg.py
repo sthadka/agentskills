@@ -2920,31 +2920,3 @@ class TestFeedbackImprovements:
         assert code_strict == 1
         assert any(f.get("check") == "uncovered_gate_packages" for f in chk_strict.get("failures", []))
 
-    def test_worktree_init_copies_checks_and_optional_paths(self, repo: Path, tmp_path: Path):
-        """sg.py worktree-init creates a worktree, copies .specgate/checks/, and handles --copy / --symlink."""
-        checks_dir = repo / ".specgate" / "checks"
-        checks_dir.mkdir(parents=True, exist_ok=True)
-        chk_script = checks_dir / "10-ok.sh"
-        chk_script.write_text("#!/bin/sh\nexit 0\n")
-        chk_script.chmod(0o755)
-
-        (repo / ".env.local").write_text("FOO=bar\n")
-        (repo / "deps_cache").mkdir()
-        (repo / "deps_cache" / "marker.txt").write_text("cached\n")
-
-        wt = tmp_path / "wt-init-test"
-        code, out = sg(repo, [
-            "worktree-init", str(wt), "-b", "feat/wt-init",
-            "--copy", ".env.local",
-            "--symlink", "deps_cache",
-            "--copy", "does_not_exist",
-        ])
-        assert code == 0, out
-        assert out["copied_checks"] is True
-        assert out["copied"] == [".env.local"]
-        assert out["symlinked"] == ["deps_cache"]
-        assert out["skipped_missing"] == ["does_not_exist"]
-        assert (wt / ".specgate" / "checks" / "10-ok.sh").is_file()
-        assert (wt / ".env.local").read_text() == "FOO=bar\n"
-        assert (wt / "deps_cache").is_symlink()
-        assert (wt / "deps_cache" / "marker.txt").read_text() == "cached\n"

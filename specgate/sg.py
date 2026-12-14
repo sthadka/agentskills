@@ -4276,82 +4276,6 @@ def cmd_retro(args: argparse.Namespace) -> None:
     })
 
 
-def cmd_worktree_init(args: argparse.Namespace) -> None:
-    root = _repo_root()
-    wt_path = Path(args.path).expanduser()
-    if not wt_path.is_absolute():
-        wt_path = (Path.cwd() / wt_path).resolve()
-    else:
-        wt_path = wt_path.resolve()
-
-    git_cmd = ["git", "worktree", "add"]
-    if args.branch:
-        git_cmd.extend(["-b", args.branch])
-    git_cmd.append(str(wt_path))
-    if args.start_point:
-        git_cmd.append(args.start_point)
-
-    res = subprocess.run(git_cmd, cwd=root, capture_output=True, text=True)
-    if res.returncode != 0:
-        _fail(
-            f"git worktree add failed: {(res.stderr or res.stdout).strip()}",
-            exit_code=1,
-            command=git_cmd,
-        )
-
-    copied_checks = False
-    src_checks = root / ".specgate" / "checks"
-    if src_checks.is_dir():
-        dst_checks = wt_path / ".specgate" / "checks"
-        dst_checks.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(src_checks, dst_checks, dirs_exist_ok=True)
-        copied_checks = True
-
-    copied: list[str] = []
-    skipped_missing: list[str] = []
-    for raw_rel in args.copy_paths or []:
-        rel = _norm_rel_path(raw_rel)
-        if not rel:
-            continue
-        src = root / rel
-        if not src.exists():
-            skipped_missing.append(rel)
-            continue
-        dst = wt_path / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        if src.is_dir():
-            shutil.copytree(src, dst, dirs_exist_ok=True)
-        else:
-            shutil.copy2(src, dst)
-        copied.append(rel)
-
-    symlinked: list[str] = []
-    for raw_rel in args.symlink_paths or []:
-        rel = _norm_rel_path(raw_rel)
-        if not rel:
-            continue
-        src = root / rel
-        if not src.exists():
-            skipped_missing.append(rel)
-            continue
-        dst = wt_path / rel
-        if dst.exists() or dst.is_symlink():
-            continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        os.symlink(src.resolve(), dst)
-        symlinked.append(rel)
-
-    _out({
-        "ok": True,
-        "worktree": str(wt_path),
-        "branch": args.branch or "",
-        "copied_checks": copied_checks,
-        "copied": copied,
-        "symlinked": symlinked,
-        "skipped_missing": skipped_missing,
-    })
-
-
 # ── CLI Wiring ──────────────────────────────────────────────────
 
 
@@ -4398,29 +4322,6 @@ def main() -> None:
     s.add_argument("--no-vale", action="store_true", dest="no_vale", help="Skip optional bundled Vale plan lint")
     s = sub.add_parser("validate-manifest", parents=[cwd_parent], help="Validate a contract manifest JSON file")
     s.add_argument("manifest")
-
-    s = sub.add_parser(
-        "worktree-init",
-        parents=[cwd_parent],
-        help="Create an isolated git worktree, copy .specgate/checks/ if present, and optionally copy/symlink untracked paths",
-    )
-    s.add_argument("path", help="Destination path for the new git worktree")
-    s.add_argument("-b", "--branch", default="", help="New branch name to create for the worktree")
-    s.add_argument("--start-point", default="", dest="start_point", help="Optional git commit/ref to branch from")
-    s.add_argument(
-        "--copy",
-        action="append",
-        default=[],
-        dest="copy_paths",
-        help="Repo-relative untracked file or directory to copy into the new worktree (repeatable)",
-    )
-    s.add_argument(
-        "--symlink",
-        action="append",
-        default=[],
-        dest="symlink_paths",
-        help="Repo-relative untracked file or directory to symlink from the source checkout (repeatable)",
-    )
 
     s = sub.add_parser("init", parents=[cwd_parent], help="Initialize a SpecGate plan from a contract manifest")
     s.add_argument("plan_name")
@@ -4588,7 +4489,6 @@ def main() -> None:
         "lint-plan": cmd_lint_plan,
         "compile-manifest": cmd_compile_manifest,
         "validate-manifest": cmd_validate_manifest,
-        "worktree-init": cmd_worktree_init,
         "init": cmd_init,
         "start-phase": cmd_start_phase,
         "check-gate": cmd_check_gate,
