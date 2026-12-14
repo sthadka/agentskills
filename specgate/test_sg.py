@@ -2967,3 +2967,46 @@ class TestFeedbackImprovements:
         code_ok, chk_ok = sg(repo, ["check-phase", "p1"])
         assert code_ok == 0, chk_ok
 
+    def test_glob_zero_depth_doublestar_and_dir_prefix_in_cli(self, repo: Path):
+        """Generated-Globs and Adapter-Globs support root `**/*.ext`, zero-depth `dir/**/file`, and `dir/` prefixes."""
+        (repo / "plan.md").write_text(
+            "# Generic Glob Plan\n"
+            "- Generated-Globs: `gen/`, `**/*.pb.go`\n"
+            "- Adapter-Globs: `src/**/client.ts`\n\n"
+            "## Phase p1: Generic Globs\n"
+            "- Gate: `true`\n"
+            "- Max-Files: 1\n\n"
+            "### REQ-1: Entrypoint wiring\n"
+            "- Summary: Non-adapter caller MUST call `invokeEndpoint`.\n"
+            "- Define: `invokeEndpoint`\n"
+            "- Consume: `invokeEndpoint` (>=1 file)\n"
+        )
+        assert sg(repo, ["compile-manifest", "plan.md", "--no-vale", "--out", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["init", "globplan", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+
+        (repo / "gen/proto").mkdir(parents=True, exist_ok=True)
+        (repo / "src").mkdir(parents=True, exist_ok=True)
+        (repo / "gen/proto/types.go").write_text("package proto\n")
+        (repo / "root.pb.go").write_text("package main\n")
+        # Zero intermediate dirs under src/**/client.ts -> MUST be excluded as adapter
+        (repo / "src/client.ts").write_text("export function invokeEndpoint() { return 1; }\n")
+        _git(repo, "add", "gen/proto/types.go", "root.pb.go", "src/client.ts")
+        _git(repo, "commit", "-q", "-m", "generated and zero-depth adapter")
+
+        code_fail, chk_fail = sg(repo, ["check-phase", "p1"])
+        assert code_fail == 1
+        assert any(
+            f.get("check") == "must_consume_in_non_test" and "src/client.ts" in f.get("excluded_adapter_files", [])
+            for f in chk_fail["failures"]
+        )
+        # gen/proto/types.go and root.pb.go excluded from blast_radius (only src/client.ts counted <= Max-Files 1)
+        assert not any(w.get("check") == "blast_radius" for w in chk_fail.get("warnings", []))
+
+        # Non-adapter caller outside src/**/client.ts satisfies Consume
+        (repo / "src/main.ts").write_text("import { invokeEndpoint } from './client';\nexport const run = () => invokeEndpoint();\n")
+        _git(repo, "add", "src/main.ts")
+        _git(repo, "commit", "-q", "-m", "wire entrypoint")
+        code_ok, chk_ok = sg(repo, ["check-phase", "p1"])
+        assert code_ok == 0, chk_ok
+

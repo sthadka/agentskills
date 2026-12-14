@@ -342,17 +342,34 @@ def _load_manifest(manifest_path: Path) -> dict[str, Any]:
     return data
 
 
+def _glob_match_single(norm: str, name: str, pat: str, *, allow_dir_prefix: bool = False) -> bool:
+    p = pat.replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    if allow_dir_prefix:
+        bare = p.rstrip("/")
+        if bare and (norm == bare or norm.startswith(bare + "/")):
+            return True
+    if fnmatch.fnmatch(norm, p) or ("/" not in p and fnmatch.fnmatch(name, p)):
+        return True
+    # fnmatch requires a literal slash for `**/`; also allow zero intermediate directories.
+    if "**/" in p:
+        collapsed = p.replace("**/", "")
+        if fnmatch.fnmatch(norm, collapsed) or ("/" not in collapsed and fnmatch.fnmatch(name, collapsed)):
+            return True
+    return False
+
+
 def _is_test_file(rel_path: str, test_globs: list[str]) -> bool:
     norm = rel_path.replace("\\", "/")
     name = norm.rsplit("/", 1)[-1]
-    for pat in test_globs:
-        if fnmatch.fnmatch(norm, pat) or fnmatch.fnmatch(name, pat):
-            return True
-    return False
+    return any(_glob_match_single(norm, name, pat) for pat in test_globs)
+
+
 def _is_asset_file(rel_path: str, asset_globs: list[str]) -> bool:
-    return _is_test_file(rel_path, asset_globs)
-
-
+    norm = rel_path.replace("\\", "/")
+    name = norm.rsplit("/", 1)[-1]
+    return any(_glob_match_single(norm, name, pat, allow_dir_prefix=True) for pat in asset_globs)
 
 
 def _matches_any_glob(rel_path: str, globs: list[str]) -> bool:
@@ -360,13 +377,7 @@ def _matches_any_glob(rel_path: str, globs: list[str]) -> bool:
         return True
     norm = rel_path.replace("\\", "/")
     name = norm.rsplit("/", 1)[-1]
-    for pat in globs:
-        p = pat.rstrip("/")
-        if norm == p or norm.startswith(p + "/"):
-            return True
-        if fnmatch.fnmatch(norm, pat) or fnmatch.fnmatch(name, pat):
-            return True
-    return False
+    return any(_glob_match_single(norm, name, pat, allow_dir_prefix=True) for pat in globs)
 
 
 def _iter_repo_files(
