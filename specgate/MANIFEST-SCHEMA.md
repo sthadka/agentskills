@@ -53,6 +53,7 @@ Embed a fenced ```` ```specgate ```` JSON block anywhere in `plan.md`; `compile-
 | `checks_dir` | `string \| string[]` | Optional | Additional repo-relative directory (or list) of executable project-specific check scripts run alongside `.specgate/checks/` (`exit 0` pass, `2` warn, non-zero fail). Compiled from top-level `Checks-Dir:` in `plan.md`. |
 | `final_build_cmd` | `string` | Optional | Full production build/bundle gate run automatically once on the final active phase (keeps intermediate phase `Gate:` commands fast while catching full-bundle/SSR/release build failures). Compiled from top-level `Build-Gate:` in `plan.md`. |
 | `source_spec` | `string` | Optional | Path to the full source design spec (fallback when `--spec` is not passed to `sg.py init`). Compiled from top-level `Source-Spec:` in `plan.md`. |
+| `gate_coverage` | `"default" \| "targeted" \| "strict"` | Optional | Controls `uncovered_gate_packages` checks (`targeted` suppresses warnings when intentionally running targeted test files alongside full typecheck/lint; `strict` hard-fails). Compiled from top-level or per-phase `Gate-Coverage:` in `plan.md`. |
 | `dead_code_marker_regex` | `string` | Optional | Regex checked against newly added diff lines in non-test files (`""` disables). |
 | `isolation_relaxation_regex` | `string` | Optional | Regex checked against removed diff lines in non-test files to warn on copy/lock/isolation removals (`""` disables). |
 | `phases` | `Phase[]` | **Yes** | Ordered sequential phases. |

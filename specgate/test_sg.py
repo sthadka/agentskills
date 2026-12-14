@@ -2832,3 +2832,119 @@ class TestFeedbackImprovements:
         code_c2_ok, chk2_ok = sg(repo, ["check-phase", "p2"], env=dict(os.environ, ALLOW_BUILD="1"))
         assert code_c2_ok == 0
         assert chk2_ok["checks"]["final_build"]["passed"] is True
+
+    def test_counterpart_file_fix_clears_untouched_finding(self, repo: Path):
+        """A finding on a counterpart_files entry is cleared when another counterpart_files entry is modified in the delta."""
+        (repo / "plan.md").write_text(
+            "# Counterpart Fix Plan\n\n"
+            "## Phase p1: Seam\n"
+            "- Gate: `true`\n\n"
+            "### REQ-1: Seam\n"
+            "- Summary: CSS selector and component attribute stay aligned.\n"
+            "- Counterparts: `ui/index.css`, `ui/Component.tsx`\n"
+        )
+        assert sg(repo, ["compile-manifest", "plan.md", "--no-vale", "--out", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["init", "cpplan", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+
+        (repo / "ui").mkdir(exist_ok=True)
+        (repo / "ui/index.css").write_text("[data-hoisted='true'] { color: red; }\n")
+        (repo / "ui/Component.tsx").write_text("export const C = () => '<div/>';\n")
+        _git(repo, "add", "ui/index.css", "ui/Component.tsx")
+        _git(repo, "commit", "-q", "-m", "initial ui")
+        sha1 = _git(repo, "rev-parse", "HEAD")
+
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        code_pkt1, pkt1 = sg(repo, ["review-packet", "p1"])
+        assert code_pkt1 == 0
+
+        review_path = repo / pkt1["expected_review_json"]
+        review_path.write_text(json.dumps({
+            "reviewed_sha": sha1,
+            "traceability": [{"req_id": "REQ-1", "status": "PARTIAL", "evidence": "missing data-hoisted"}],
+            "findings": [{
+                "id": "F1",
+                "severity": "high",
+                "category": "correctness",
+                "file": "ui/index.css:1",
+                "summary": "Dead selector: Component.tsx never sets data-hoisted",
+                "recommendation": "Add data-hoisted='true' in ui/Component.tsx",
+            }],
+        }))
+        code_acc, _ = sg(repo, ["accept-review", "p1", str(review_path)])
+        assert code_acc in (1, 2)
+
+        # Fix in ui/Component.tsx (counterpart) without touching ui/index.css
+        (repo / "ui/Component.tsx").write_text("export const C = () => '<div data-hoisted=\"true\"/>';\n")
+        _git(repo, "add", "ui/Component.tsx")
+        _git(repo, "commit", "-q", "-m", "fix counterpart")
+
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        code_pkt2, pkt2 = sg(repo, ["review-packet", "p1"])
+        assert code_pkt2 == 0, pkt2
+
+    def test_gate_coverage_targeted_suppresses_uncovered_warning(self, repo: Path):
+        """Gate-Coverage: targeted suppresses uncovered_gate_packages warnings unless --strict-gate-coverage is passed."""
+        (repo / "pkg_a").mkdir(exist_ok=True)
+        (repo / "pkg_b").mkdir(exist_ok=True)
+        (repo / "pkg_a/a.test.ts").write_text("export const t = 1;\n")
+        (repo / "pkg_b/b.test.ts").write_text("export const t = 1;\n")
+        _git(repo, "add", "pkg_a/a.test.ts", "pkg_b/b.test.ts")
+        _git(repo, "commit", "-q", "-m", "seed tests")
+
+        (repo / "plan.md").write_text(
+            "# Targeted Gate Plan\n"
+            "- Gate-Coverage: targeted\n\n"
+            "## Phase p1: Targeted\n"
+            "- Gate: `vitest run pkg_a/a.test.ts && true || true`\n\n"
+            "### REQ-1: Targeted\n"
+            "- Summary: Modify pkg_b while running targeted pkg_a test.\n"
+        )
+        assert sg(repo, ["compile-manifest", "plan.md", "--no-vale", "--out", ".specgate/contracts.json"])[0] == 0
+        compiled = json.loads((repo / ".specgate/contracts.json").read_text())
+        assert compiled["gate_coverage"] == "targeted"
+
+        assert sg(repo, ["init", "tgplan", "--manifest", ".specgate/contracts.json"])[0] == 0
+        assert sg(repo, ["start-phase", "p1"])[0] == 0
+        (repo / "pkg_b/b.ts").write_text("export const b = 2;\n")
+        _git(repo, "add", "pkg_b/b.ts")
+        _git(repo, "commit", "-q", "-m", "touch pkg_b")
+
+        code_ok, chk_ok = sg(repo, ["check-phase", "p1"])
+        assert code_ok == 0
+        assert chk_ok["checks"]["gate_package_coverage"]["gate_coverage"] == "targeted"
+        assert not any(w.get("check") == "uncovered_gate_packages" for w in chk_ok.get("warnings", []))
+
+        # Explicit --strict-gate-coverage still overrides targeted opt-out
+        code_strict, chk_strict = sg(repo, ["check-phase", "p1", "--strict-gate-coverage"])
+        assert code_strict == 1
+        assert any(f.get("check") == "uncovered_gate_packages" for f in chk_strict.get("failures", []))
+
+    def test_worktree_init_copies_checks_and_optional_paths(self, repo: Path, tmp_path: Path):
+        """sg.py worktree-init creates a worktree, copies .specgate/checks/, and handles --copy / --symlink."""
+        checks_dir = repo / ".specgate" / "checks"
+        checks_dir.mkdir(parents=True, exist_ok=True)
+        chk_script = checks_dir / "10-ok.sh"
+        chk_script.write_text("#!/bin/sh\nexit 0\n")
+        chk_script.chmod(0o755)
+
+        (repo / ".env.local").write_text("FOO=bar\n")
+        (repo / "deps_cache").mkdir()
+        (repo / "deps_cache" / "marker.txt").write_text("cached\n")
+
+        wt = tmp_path / "wt-init-test"
+        code, out = sg(repo, [
+            "worktree-init", str(wt), "-b", "feat/wt-init",
+            "--copy", ".env.local",
+            "--symlink", "deps_cache",
+            "--copy", "does_not_exist",
+        ])
+        assert code == 0, out
+        assert out["copied_checks"] is True
+        assert out["copied"] == [".env.local"]
+        assert out["symlinked"] == ["deps_cache"]
+        assert out["skipped_missing"] == ["does_not_exist"]
+        assert (wt / ".specgate" / "checks" / "10-ok.sh").is_file()
+        assert (wt / ".env.local").read_text() == "FOO=bar\n"
+        assert (wt / "deps_cache").is_symlink()
+        assert (wt / "deps_cache" / "marker.txt").read_text() == "cached\n"

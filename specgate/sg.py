@@ -834,6 +834,7 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
     ignore_dirs: list[str] = []
     final_build_cmd = ""
     source_spec = ""
+    gate_coverage = ""
     cur_phase: dict[str, Any] | None = None
     cur_req: dict[str, Any] | None = None
     phase_re = re.compile(r"^#{2,3}\s+Phase\s+([A-Za-z0-9._-]+)(?:\s*[:—-]\s*(.+))?$", re.IGNORECASE)
@@ -903,6 +904,10 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
                 elif top_key in ("source-spec", "source_spec", "spec"):
                     toks = _extract_backtick_tokens(top_val)
                     source_spec = toks[0] if toks else top_val
+                elif top_key in ("gate-coverage", "gate_coverage"):
+                    val_gc = top_val.strip("` ").lower()
+                    if val_gc in ("default", "targeted", "strict"):
+                        gate_coverage = val_gc
             continue
         rm = req_heading_re.match(line) or req_bullet_re.match(line)
         if rm:
@@ -936,6 +941,10 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
                 num_m = re.search(r"\d+", val)
                 if num_m:
                     cur_phase["max_files"] = int(num_m.group(0))
+            elif key in ("gate-coverage", "gate_coverage"):
+                val_gc = val.strip("` ").lower()
+                if val_gc in ("default", "targeted", "strict"):
+                    cur_phase["gate_coverage"] = val_gc
             elif key in ("spec-ref", "spec_ref", "spec-refs", "spec_refs"):
                 toks = _extract_backtick_tokens(val) or [v.strip() for v in val.split(",") if v.strip()]
                 refs: list[str] = []
@@ -1017,6 +1026,8 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
         result["final_build_cmd"] = final_build_cmd
     if source_spec:
         result["source_spec"] = source_spec
+    if gate_coverage:
+        result["gate_coverage"] = gate_coverage
     return result
 
 
@@ -2506,16 +2517,26 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
             "message": f"Phase touched {len(changed_prod_files)} non-test files (recommended cap: {max_files}); reviewer should apply elevated scrutiny.",
         })
     # 7a-ii. Cross-package Gate: coverage drift check (warns or hard-fails when modified packages are absent from Gate:)
-    uncovered_pkgs = _detect_uncovered_gate_packages(strict_cmd, changed_prod_files, root=root, test_globs=test_globs)
-    strict_cov = bool(getattr(args, "strict_gate_coverage", False) or phase.get("strict_gate_coverage") or manifest.get("strict_gate_coverage"))
+    gate_cov_mode = str(phase.get("gate_coverage") or manifest.get("gate_coverage") or "").strip().lower()
+    strict_cov = bool(
+        getattr(args, "strict_gate_coverage", False)
+        or phase.get("strict_gate_coverage")
+        or manifest.get("strict_gate_coverage")
+        or gate_cov_mode == "strict"
+    )
+    targeted_cov = gate_cov_mode == "targeted" and not strict_cov
+    uncovered_pkgs = [] if targeted_cov else _detect_uncovered_gate_packages(
+        strict_cmd, changed_prod_files, root=root, test_globs=test_globs
+    )
     checks["gate_package_coverage"] = {
         "uncovered_packages": uncovered_pkgs,
+        "gate_coverage": gate_cov_mode or "default",
         "passed": len(uncovered_pkgs) == 0,
     }
     if uncovered_pkgs:
         cov_msg = (
             f"Modified non-test package(s) {uncovered_pkgs} are not covered by `Gate:` (`{strict_cmd}`). "
-            "Add the touched package(s) to `Gate:` in `plan.md` and recompile so cross-package regressions cannot slip through."
+            "Add the touched package(s) to `Gate:` in `plan.md` and recompile (or set `Gate-Coverage: targeted` if intentionally using targeted tests)."
         )
         if strict_cov:
             failures.append({
@@ -3023,11 +3044,23 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
             # Enforce "No Trickle-Fix": every prior critical/high finding's file must be touched (or acked).
             test_globs = manifest.get("test_globs", DEFAULT_TEST_GLOBS)
             delta_test_files = [f for f in delta_changed if _is_test_file(f, test_globs)]
+            phase_counterpart_files: set[str] = set()
+            for req in phase.get("requirements", []):
+                for cp in req.get("counterpart_files") or []:
+                    cp_base = _norm_rel_path(_finding_file_path(str(cp).strip()) or str(cp).strip())
+                    if cp_base:
+                        phase_counterpart_files.add(cp_base)
 
             def _finding_touched_in_delta(pf: dict[str, Any], fpath: str) -> bool:
                 if fpath in delta_changed_set:
                     return True
-                if pf.get("category") in ("test", "testing") and delta_test_files:
+                if fpath in phase_counterpart_files and any(
+                    cp != fpath and cp in delta_changed_set for cp in phase_counterpart_files
+                ):
+                    return True
+                cat = str(pf.get("category", "") or "").strip().lower()
+                is_test_cat = cat in ("test", "testing", "coverage") or (cat.startswith("t") and cat[1:].isdigit())
+                if is_test_cat and delta_test_files:
                     pdir = Path(fpath).parent
                     pstem = Path(fpath).stem
                     for tf in delta_test_files:
@@ -4243,6 +4276,82 @@ def cmd_retro(args: argparse.Namespace) -> None:
     })
 
 
+def cmd_worktree_init(args: argparse.Namespace) -> None:
+    root = _repo_root()
+    wt_path = Path(args.path).expanduser()
+    if not wt_path.is_absolute():
+        wt_path = (Path.cwd() / wt_path).resolve()
+    else:
+        wt_path = wt_path.resolve()
+
+    git_cmd = ["git", "worktree", "add"]
+    if args.branch:
+        git_cmd.extend(["-b", args.branch])
+    git_cmd.append(str(wt_path))
+    if args.start_point:
+        git_cmd.append(args.start_point)
+
+    res = subprocess.run(git_cmd, cwd=root, capture_output=True, text=True)
+    if res.returncode != 0:
+        _fail(
+            f"git worktree add failed: {(res.stderr or res.stdout).strip()}",
+            exit_code=1,
+            command=git_cmd,
+        )
+
+    copied_checks = False
+    src_checks = root / ".specgate" / "checks"
+    if src_checks.is_dir():
+        dst_checks = wt_path / ".specgate" / "checks"
+        dst_checks.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src_checks, dst_checks, dirs_exist_ok=True)
+        copied_checks = True
+
+    copied: list[str] = []
+    skipped_missing: list[str] = []
+    for raw_rel in args.copy_paths or []:
+        rel = _norm_rel_path(raw_rel)
+        if not rel:
+            continue
+        src = root / rel
+        if not src.exists():
+            skipped_missing.append(rel)
+            continue
+        dst = wt_path / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_dir():
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+        else:
+            shutil.copy2(src, dst)
+        copied.append(rel)
+
+    symlinked: list[str] = []
+    for raw_rel in args.symlink_paths or []:
+        rel = _norm_rel_path(raw_rel)
+        if not rel:
+            continue
+        src = root / rel
+        if not src.exists():
+            skipped_missing.append(rel)
+            continue
+        dst = wt_path / rel
+        if dst.exists() or dst.is_symlink():
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(src.resolve(), dst)
+        symlinked.append(rel)
+
+    _out({
+        "ok": True,
+        "worktree": str(wt_path),
+        "branch": args.branch or "",
+        "copied_checks": copied_checks,
+        "copied": copied,
+        "symlinked": symlinked,
+        "skipped_missing": skipped_missing,
+    })
+
+
 # ── CLI Wiring ──────────────────────────────────────────────────
 
 
@@ -4289,6 +4398,29 @@ def main() -> None:
     s.add_argument("--no-vale", action="store_true", dest="no_vale", help="Skip optional bundled Vale plan lint")
     s = sub.add_parser("validate-manifest", parents=[cwd_parent], help="Validate a contract manifest JSON file")
     s.add_argument("manifest")
+
+    s = sub.add_parser(
+        "worktree-init",
+        parents=[cwd_parent],
+        help="Create an isolated git worktree, copy .specgate/checks/ if present, and optionally copy/symlink untracked paths",
+    )
+    s.add_argument("path", help="Destination path for the new git worktree")
+    s.add_argument("-b", "--branch", default="", help="New branch name to create for the worktree")
+    s.add_argument("--start-point", default="", dest="start_point", help="Optional git commit/ref to branch from")
+    s.add_argument(
+        "--copy",
+        action="append",
+        default=[],
+        dest="copy_paths",
+        help="Repo-relative untracked file or directory to copy into the new worktree (repeatable)",
+    )
+    s.add_argument(
+        "--symlink",
+        action="append",
+        default=[],
+        dest="symlink_paths",
+        help="Repo-relative untracked file or directory to symlink from the source checkout (repeatable)",
+    )
 
     s = sub.add_parser("init", parents=[cwd_parent], help="Initialize a SpecGate plan from a contract manifest")
     s.add_argument("plan_name")
@@ -4456,6 +4588,7 @@ def main() -> None:
         "lint-plan": cmd_lint_plan,
         "compile-manifest": cmd_compile_manifest,
         "validate-manifest": cmd_validate_manifest,
+        "worktree-init": cmd_worktree_init,
         "init": cmd_init,
         "start-phase": cmd_start_phase,
         "check-gate": cmd_check_gate,
