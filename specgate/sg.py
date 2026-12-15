@@ -948,6 +948,8 @@ def compile_markdown_plan(md_text: str, default_name: str = "compiled-plan") -> 
         if cur_req is None:
             if key == "mode":
                 cur_phase["execution_mode"] = val.strip("` ").lower()
+            elif key == "fast-gate":
+                cur_phase["fast_gate_cmd"] = val.strip("` ")
             elif key == "blind-review":
                 cur_phase["blind_review"] = {"true": True, "false": False}.get(val.lower(), val)
             elif key in ("gate", "strict_gate_cmd", "strict-gate"):
@@ -1497,6 +1499,8 @@ def validate_manifest_data(data: dict[str, Any]) -> tuple[list[str], list[str]]:
                 "(parallel write workers are only allowed when a compiler/linter oracle enforces completeness)."
             )
 
+        if "fast_gate_cmd" in ph and (not isinstance(ph["fast_gate_cmd"], str) or not ph["fast_gate_cmd"].strip()):
+            errors.append(f"{prefix}.fast_gate_cmd must be a non-empty shell command.")
         if not isinstance(ph.get("blind_review", False), bool):
             errors.append(f"{prefix}.blind_review must be true or false.")
         if not str(ph.get("strict_gate_cmd", "")).strip():
@@ -1808,7 +1812,7 @@ def cmd_check_gate(args: argparse.Namespace) -> None:
                 .replace("{changed_test_files}", " ".join(shlex.quote(f) for f in cf_tests))
                 .replace("{changed_all_files}", " ".join(shlex.quote(f) for f in cf_all))
             )
-        norm = " ".join(expanded.split())
+        norm = expanded
         if norm in cmd_cache:
             rc, dur, excerpt, log_rel = cmd_cache[norm]
             cached = True
@@ -2307,17 +2311,25 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
             .replace("{changed_test_files}", " ".join(shlex.quote(f) for f in changed_test_files))
             .replace("{changed_all_files}", " ".join(shlex.quote(f) for f in changed_files))
         )
+    if getattr(args, "fast", False):
+        if not phase.get("fast_gate_cmd"):
+            _fail("No Fast-Gate configured.", exit_code=2)
+        cmd = _expand_gate_cmd(phase["fast_gate_cmd"])
+        started = time.monotonic()
+        result = _run(cmd, cwd=root)
+        _out({"ok": result.returncode == 0, "fast_only": True, "cmd": cmd,
+              "duration_sec": round(time.monotonic() - started, 3),
+              "output": (result.stdout + result.stderr)[-4000:]}, exit_code=int(result.returncode != 0))
+        return
     # 1. Strict toolchain gate command
     cmd_cache: dict[str, subprocess.CompletedProcess[str]] = {}
 
-    def _norm_cmd(cmd: str) -> str:
-        return " ".join(cmd.split())
 
     strict_cmd = _expand_gate_cmd(phase["strict_gate_cmd"])
     t_strict = time.monotonic()
     r_strict = _run(strict_cmd, cwd=root)
     strict_dur = round(time.monotonic() - t_strict, 1)
-    cmd_cache[_norm_cmd(strict_cmd)] = r_strict
+    cmd_cache[strict_cmd] = r_strict
     checks["strict_gate"] = {
         "cmd": strict_cmd,
         "exit_code": r_strict.returncode,
@@ -2325,20 +2337,20 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
         "passed": r_strict.returncode == 0,
     }
     if r_strict.returncode == 0:
-        cur_cmd_norm = _norm_cmd(phase["strict_gate_cmd"])
+        cur_cmd_norm = phase["strict_gate_cmd"]
         ref_id: str | None = None
         ref_dur: float | None = None
         same_prev_dur = pstate.get("gate_duration_sec")
         same_prev_sum = pstate.get("last_gate_summary")
         same_prev_cmd = same_prev_sum.get("cmd") if isinstance(same_prev_sum, dict) else None
         if isinstance(same_prev_dur, (int, float)) and (
-            same_prev_cmd is None or _norm_cmd(str(same_prev_cmd)) == _norm_cmd(strict_cmd)
+            same_prev_cmd is None or same_prev_cmd == strict_cmd
         ):
             ref_id = args.phase_id
             ref_dur = float(same_prev_dur)
         if ref_dur is None and idx > 0:
             for prev_phase in reversed(manifest["phases"][:idx]):
-                if _norm_cmd(str(prev_phase.get("strict_gate_cmd", ""))) != cur_cmd_norm:
+                if prev_phase.get("strict_gate_cmd") != cur_cmd_norm:
                     continue
                 prev_ps = state["phases"].get(prev_phase["id"], {})
                 pd = prev_ps.get("gate_duration_sec")
@@ -2384,7 +2396,7 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
     oracle_cmd = _expand_gate_cmd(str(phase.get("mechanical_oracle_cmd", "")).strip())
     if oracle_cmd:
         r_oracle = _run(oracle_cmd, cwd=root)
-        cmd_cache[_norm_cmd(oracle_cmd)] = r_oracle
+        cmd_cache[oracle_cmd] = r_oracle
         checks["mechanical_oracle"] = {
             "cmd": oracle_cmd,
             "exit_code": r_oracle.returncode,
@@ -2572,7 +2584,7 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
         # 6. Optional per-requirement executable verify_cmd (deduplicated within phase)
         vcmd = _expand_gate_cmd(str(req.get("verify_cmd", "")).strip())
         if vcmd:
-            norm_vcmd = _norm_cmd(vcmd)
+            norm_vcmd = vcmd
             if norm_vcmd in cmd_cache:
                 rv = cmd_cache[norm_vcmd]
             else:
@@ -2774,7 +2786,7 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
             final_build_verified_sha = prev_fb_sha
             final_build_verified_cmd = fb_cmd
         else:
-            norm_fb = _norm_cmd(fb_cmd)
+            norm_fb = fb_cmd
             if norm_fb in cmd_cache:
                 r_fb = cmd_cache[norm_fb]
             else:
@@ -2849,8 +2861,10 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
             })
             for script in project_scripts:
                 rel_script = script.relative_to(root_res).as_posix()
+                script_start = time.monotonic()
                 r_pc = subprocess.run([str(script)], cwd=root, env=check_env, capture_output=True, text=True)
                 pc_results.append({
+                    "duration_sec": round(time.monotonic() - script_start, 3),
                     "script": rel_script,
                     "exit_code": r_pc.returncode,
                     "status": "pass" if r_pc.returncode == 0 else ("warn" if r_pc.returncode == 2 else "fail"),
@@ -2936,6 +2950,7 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
             warnings=[f"{w.get('check')}:{w.get('script')}" if w.get("check") == "project_check" else str(w.get("check", "")) for w in warnings],
             duration_sec=strict_dur,
             changed_non_test_files=len(changed_prod_files),
+            scripts=checks.get("project_checks", {}).get("results", []),
         )
 
     _out(
@@ -3798,6 +3813,8 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
         categories=cat_counts,
         repeat_files=repeat_files,
         non_pass_count=len(non_pass_reqs),
+        reopened=pstate["progress"]["reopened"],
+        regressed=pstate["progress"]["regressed"],
     )
 
     payload: dict[str, Any] = {
@@ -4124,6 +4141,7 @@ def cmd_close_phase(args: argparse.Namespace) -> None:
         _out(payload, exit_code=1)
 
     pstate["status"] = "closed"
+    pstate["closed_requirements"] = [req["id"] for req in phase["requirements"]]
     pstate["end_sha"] = head
     pstate["closed_at"] = _now()
     if dirty_info["ignored"]:
@@ -4383,6 +4401,74 @@ def cmd_note(args: argparse.Namespace) -> None:
     })
 
 
+FEEDBACK_TYPES = ("escaped-defect", "user-correction", "missed-requirement", "false-positive",
+                  "unnecessary-complexity", "ineffective-check", "duplicate-check", "caught-defect")
+
+
+def cmd_feedback(args):
+    root = _repo_root()
+    state, path = _load_state(root, _resolve_plan_name(args))
+    ps = state["phases"].get(args.phase_id, {})
+    if ps.get("status") != "closed":
+        _fail("Feedback requires a closed phase.")
+    if args.requirement and args.requirement not in ps.get("closed_requirements", []):
+        _fail("Requirement not recorded at closure.")
+    if not args.note.strip() or not args.category.strip():
+        _fail("Provide a category and observation.")
+    record = dict(outcome=args.type, requirement=args.requirement, category=args.category,
+                  check=args.check, note=args.note, end_sha=ps["end_sha"])
+    _append_diag_event(path, state, "feedback", phase=args.phase_id, force=True, **record)
+    _out({"ok": True, **record})
+
+
+def _outcomes(events):
+    feedback = []
+    counts = {}
+    checks = {}
+    reviews = {}
+    seconds = 0
+    reopened = 0
+
+    def stats(name):
+        return checks.setdefault(name, {"runs": 0, "seconds": 0, "signals": {}})
+
+    for event in events:
+        kind = event.get("event")
+        if kind == "feedback":
+            feedback.append(event)
+            outcome = event["outcome"]
+            counts[outcome] = counts.get(outcome, 0) + 1
+            if event.get("check"):
+                signals = stats(event["check"])["signals"]
+                signals[outcome] = signals.get(outcome, 0) + 1
+        elif kind == "check-phase":
+            seconds += event.get("duration_sec", 0)
+            for script in event.get("scripts", []):
+                entry = stats(script["script"])
+                entry["runs"] += 1
+                entry["seconds"] += script["duration_sec"]
+        elif kind == "accept-review":
+            reviews.setdefault(event["phase"], event.get("ok"))
+            reopened += len(event.get("reopened", []))
+    for entry in checks.values():
+        signals = entry["signals"]
+        actions = []
+        if signals.get("caught-defect"):
+            actions.append("retain coverage")
+        if signals.get("duplicate-check"):
+            actions.append("consolidate duplicate coverage")
+        if signals.get("false-positive"):
+            actions.append("investigate noise before downgrading")
+        if signals.get("ineffective-check"):
+            actions.append("replace or retire only after verifying equivalent coverage")
+        if entry["seconds"] > max(1, seconds * 0.2):
+            actions.append("profile cost")
+        entry["recommendations"] = actions
+    return {"feedback": feedback, "counts": counts, "checks": checks, "strict_seconds": seconds,
+            "first_passes": sum(bool(v) for v in reviews.values()), "reviewed_phases": len(reviews),
+            "reopened": reopened}
+
+
 def cmd_retro(args: argparse.Namespace) -> None:
     root = _repo_root()
     state, state_path = _load_state(root, _resolve_plan_name(args))
@@ -4456,6 +4542,7 @@ def cmd_retro(args: argparse.Namespace) -> None:
                 repo_notes.append(item)
 
     repeated_heuristics = {k: v for k, v in sorted(heuristic_warn_counts.items()) if v >= 2}
+    outcomes = _outcomes(events)
     generic_signals = {
         "untouched_blocks": untouched_blocks,
         "ack_untouched_overrides": ack_overrides,
@@ -4509,6 +4596,14 @@ def cmd_retro(args: argparse.Namespace) -> None:
             lines.append(f"- Note: {pfx}{n['message']}")
         if len(lines) == repo_start:
             lines.append("- _(none)_")
+        lines.extend(["", "### Delivery outcomes (recorded events only)",
+                      f"- First passes: {outcomes['first_passes']}/{outcomes['reviewed_phases']}; "
+                      f"reopened: {outcomes['reopened']}; strict gate seconds: {outcomes['strict_seconds']:.2f}"])
+        for item in outcomes["feedback"]:
+            lines.append(f"- {item['phase']} {item['requirement']} {item['outcome']} ({item['category']}): {item['note']}")
+        for name, entry in outcomes["checks"].items():
+            lines.append(f"- `{name}`: {entry['runs']} runs, {entry['seconds']:.3f}s, {entry['signals']} "
+                         + "; ".join(entry["recommendations"]))
         print("\n".join(lines))
         return
 
@@ -4519,6 +4614,7 @@ def cmd_retro(args: argparse.Namespace) -> None:
         "event_count": len(events),
         "generic_skill_signals": generic_signals,
         "local_repo_signals": local_repo_signals,
+        "outcomes": outcomes,
     })
 
 
@@ -4616,6 +4712,7 @@ def main() -> None:
         dest="ignore_dirty",
         help="One-shot repo-relative path or glob for unrelated shared-worktree dirty files (repeatable)",
     )
+    s.add_argument("--fast", action="store_true", help="Run only Fast-Gate; never record a mechanical pass")
     s.add_argument(
         "--working-tree",
         action="store_true",
@@ -4712,6 +4809,13 @@ def main() -> None:
 
     s = sub.add_parser("deferred", parents=[plan_parent], help="List accepted Medium/Low follow-up findings across phases")
     s.add_argument("--markdown", action="store_true", help="Emit Markdown follow-up ledger instead of JSON")
+    s = sub.add_parser("feedback", parents=[plan_parent], help="Record an observed post-handoff outcome")
+    s.add_argument("phase_id")
+    s.add_argument("--type", choices=FEEDBACK_TYPES, required=True)
+    s.add_argument("--category", required=True)
+    s.add_argument("--requirement", default="")
+    s.add_argument("--check", default="", help="Exact check path or identifier for harness recommendations")
+    s.add_argument("--note", required=True)
     s = sub.add_parser("note", parents=[plan_parent], help="Record a 1-line qualitative diagnostic note (generic skill vs local repo)")
     s.add_argument("message", help="Concise observation")
     s.add_argument("--scope", choices=("generic", "repo"), default="repo", help="Whether this observation applies to generic specgate or this local repo")
@@ -4753,6 +4857,7 @@ def main() -> None:
         "status": cmd_status,
         "deferred": cmd_deferred,
         "note": cmd_note,
+        "feedback": cmd_feedback,
         "retro": cmd_retro,
     }
     dispatch[args.cmd](args)

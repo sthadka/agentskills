@@ -124,6 +124,34 @@ def test_blind_then_compare(repo):
     assert sg(repo, accept)[1]["progress"]["pause"]
 
 
+def test_fast_gate_and_post_handoff(repo):
+    plan = repo / ".specgate/plan.md"
+    plan.parent.mkdir()
+    plan.write_text("## Phase p1: Core\n- Fast-Gate: `test -f a.go`\n- Gate: `true`\n### REQ-1: Export A\n")
+    assert sg(repo, ["compile-manifest", str(plan), "--no-vale"])[0] == 0
+    assert sg(repo, ["init", "quick", "--manifest", ".specgate/contracts.json"])[0] == 0
+    assert sg(repo, ["start-phase", "p1"])[0] == 0
+    quick = ["check-phase", "p1", "--fast"]
+    assert sg(repo, quick)[0] == 1
+    (repo / "a.go").write_text("package a\nfunc A() {}\n")
+    _git(repo, "add", "a.go")
+    _git(repo, "commit", "-qm", "export A")
+    assert sg(repo, quick)[0] == 0
+    assert sg(repo, ["review-packet", "p1"])[0] == 1
+    feedback = ["feedback", "p1", "--type", "false-positive", "--category", "lint",
+                "--note", "Flagged valid export", "--check", "lint", "--requirement"]
+    assert sg(repo, feedback + ["REQ-1"])[0] == 1
+    assert sg(repo, ["check-phase", "p1"])[0] == 0
+    assert _review_and_close(repo, "p1")[0] == 0
+    assert sg(repo, feedback + ["unknown"])[0] == 1
+    assert sg(repo, feedback + ["REQ-1"])[0] == 0
+    outcomes = sg(repo, ["retro"])[1]["outcomes"]
+    assert outcomes["counts"] == {"false-positive": 1}
+    assert outcomes["feedback"][0]["end_sha"] == _git(repo, "rev-parse", "HEAD")
+    assert "investigate noise" in outcomes["checks"]["lint"]["recommendations"][0]
+    assert "Flagged valid export" in sg(repo, ["retro", "--markdown"])[1]["_raw"]
+
+
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     r = tmp_path / "proj"

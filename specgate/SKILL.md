@@ -93,6 +93,7 @@ python3 .specgate/sg.py start-phase <phase-id>
 - Iterate with targeted local tests and run code formatters (e.g. `gofmt`, `prettier`, `ruff format`) before committing, then commit cleanly and run `sg.py check-phase` once before `sg.py review-packet`.
 
 ### Step 3: Run Hard-Fail Mechanical Gate
+For slow gates, declare `Fast-Gate:` with a cheap command and use `check-phase P --fast` during implementation. It never grants verification credit. Baseline `check-gate --all` reuses identical expanded commands within one invocation.
 ```bash
 # Optional pre-commit dry-run against working tree (does not pin checked_sha):
 python3 .specgate/sg.py check-phase <phase-id> --working-tree
@@ -149,6 +150,9 @@ python3 .specgate/sg.py deferred --markdown
 ```
 - **Diagnostic mode (optional):** Pass `--diag` to `sg.py init` (or set `SPECGATE_DIAG=1`) to passively log gate transitions to `.specgate/<plan>/events.jsonl`. Record qualitative friction with `sg.py note "<msg>" --scope generic|repo` only when real misses occur, and run `sg.py retro --markdown` at plan close to separate generic `specgate` improvements from local `.specgate/checks/` candidates.
 `close-phase` enforces `checked_sha == reviewed_sha == HEAD` and no uncommitted changes to phase or unacknowledged files, marks the phase `closed`, unlocks `next_phase`, and surfaces the **Accepted Medium/Low Follow-Up Ledger** (`accepted_followups` per phase, plus `deferred_followup_ledger` across the plan when the final phase closes). When a phase already passed review (`0` Critical/High) at `prev_sha`, `close-phase <phase-id> --verify-polish` (alias `--amend-close`) verifies a small (`<= 3` files) Medium/Low polish commit via `check-phase` + `sibling_sweep` and updates `end_sha` without a full second LLM review round. On multi-phase plans, once `all_phases_closed: true`, do a quick `git diff <base_sha>..HEAD --stat` cross-phase seam check to confirm every new RPC/DTO/export has a real end-user consumer before merging. Use `sg.py status --markdown` or `sg.py deferred [--markdown]` at handoff to review remaining polish items without grepping JSON files.
+
+### After handoff
+When new evidence arrives, run `sg.py feedback P --type escaped-defect --requirement R --category missing-boundary --note "Observed behavior"` (use `--plan` for older plans). Feedback works without diagnostics. Attribute a `caught-defect`, `duplicate-check`, `false-positive` or `ineffective-check` to `--check <repo-relative-script>` when supported by evidence. `retro --markdown` compares recorded results with internal review and timing data when diagnostics were enabled. Missing feedback does not establish success. Propose harness changes separately for independent approval. Never retire a safeguard for infrequent firing alone.
 
 ### Shared Worktree Resilience (Unrelated Dirty Files)
 When operating in a shared worktree containing unrelated uncommitted work from the user or another agent:

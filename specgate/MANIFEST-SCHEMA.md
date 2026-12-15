@@ -64,6 +64,8 @@ Embed a fenced ```` ```specgate ```` JSON block anywhere in `plan.md`; `compile-
 |---|---|---|---|
 | `id` | `string` | **Yes** | Unique slug (e.g. `"phase-1-core"`). |
 | `title` | `string` | Optional | Short human summary. |
+| `fast_gate_cmd` | `string` | Optional | `Fast-Gate:` preliminary command with the same placeholders as `Gate:`. Run via `check-phase P --fast`. Never substitutes for `Gate:`. |
+| `blind_review` | `boolean` | Optional | `Blind-Review: true` requires diff-only observations before contract comparison at each HEAD. |
 | `execution_mode` | `"direct" \| "swarm"` | Optional | Default `"direct"`. `"swarm"` is **rejected** unless `mechanical_oracle_cmd` is set. |
 | `max_files` | `integer` | Optional | Advisory blast-radius cap (default `15`; recommended `10–12` single-layer, `15–18` full-stack vertical slices; warns above `18`). Exceeding it emits a **warning** (never a hard block) surfaced in `review-packet`. |
 | `strict_gate_cmd` | `string` | **Yes** | Full toolchain gate (strict typecheck + full linter + build + full modified package tests — avoid narrowed single-test filters like `-run`/`-k`/`-t` in `Gate:`). Must exit `0`. |
