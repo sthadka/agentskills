@@ -191,6 +191,9 @@ def test_final_build_becomes_required_on_deferral(repo):
     assert sg(repo, ["amend-phase", "one", "--approve", drift["proposed"], "--reason", "Build now"])[0] == 0
     code, check = sg(repo, ["check-phase", "one"])
     assert code == 1 and not check["checks"]["final_build"]["passed"]
+    _write_manifest(repo, {"phases": phases})
+    code, drift = sg(repo, ["defer-phase", "one", "--force", "--reason", "Skip build"])
+    assert code == 1 and "Contract changed" in drift["error"]
 
 
 @pytest.fixture
@@ -1309,6 +1312,7 @@ class TestFeedbackImprovements:
         assert code == 0
         assert any(w.get("check") == "unprocessed_review" for w in pkt2["warnings"])
         skipped = json.loads(rev.read_text())
+        skipped["findings"][0]["severity"] = "HiGh"
         for version in (3, 4):
             skipped["reviewed_sha"] = _git(repo, "rev-parse", "HEAD")
             rev.write_text(json.dumps(skipped))

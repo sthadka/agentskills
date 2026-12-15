@@ -3076,7 +3076,7 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
                     for row in prev_trace
                     if isinstance(row, dict) and row.get("status") != "PASS"
                 ]
-                if (all(isinstance(f, dict) and f.get("severity") in VALID_SEVERITIES for f in prev_findings)
+                if (all(_valid_finding(f) for f in prev_findings)
                         and all(isinstance(row, dict) and isinstance(row.get("req_id"), str) for row in prev_trace)):
                     _track_progress(pstate, {**prev_rev, "findings": prev_findings, "traceability": prev_trace},
                                     phase, thresholds["max_medium"])
@@ -3583,6 +3583,10 @@ def _check_pause(ps, head, limit):
               escalate_to_user=True, progress=ps["progress"])
 
 
+def _valid_finding(f):
+    return isinstance(f, dict) and str(f.get("severity")).lower() in VALID_SEVERITIES
+
+
 def _track_progress(ps, report, phase, limit):
     findings = report["findings"]
     mediums = sum(f["severity"].lower() == "medium" for f in findings)
@@ -3687,7 +3691,7 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
         schema_errors.append("'traceability' must be an array")
     else:
         _validate_trace(root, phase, trace, schema_errors)
-    if not isinstance(findings, list) or any(not isinstance(f, dict) or str(f.get("severity")).lower() not in VALID_SEVERITIES for f in findings):
+    if not isinstance(findings, list) or not all(_valid_finding(f) for f in findings):
         schema_errors.append("'findings' must be an array with valid severities")
     if schema_errors:
         _out({"ok": False, "schema_errors": schema_errors}, exit_code=2)
@@ -4222,6 +4226,10 @@ def cmd_defer_phase(args: argparse.Namespace) -> None:
         _fail("defer-phase requires a non-empty `--reason` explaining why the phase is deferred.", exit_code=2)
     if pstate.get("status") == "closed":
         _fail(f"Phase '{args.phase_id}' is already closed and cannot be deferred.", exit_code=1)
+    for active_id, active in state["phases"].items():
+        if active["status"] == "active":
+            _, active_phase = _get_phase(manifest, active_id)
+            _require_contract(manifest, active_phase, state)
     if pstate.get("status") == "active" and not getattr(args, "force", False):
         start_sha = pstate.get("start_sha") or ""
         if start_sha and _committed_changed_files(root, start_sha):
