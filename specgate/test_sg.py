@@ -93,6 +93,14 @@ def test_contract_revision_and_evidence(repo):
     ev["implementation"] = ["README.md:1"]
     report.write_text(json.dumps(body))
     assert sg(repo, accept)[0] == 0
+    # Non-binding hygiene metadata edits (ignore_dirty_globs, test_harness_notes, max_files, counterpart_files) must NOT drift contract
+    data["ignore_dirty_globs"] = ["unrelated.lock"]
+    data["test_harness_notes"] = ["node-only"]
+    phase["max_files"] = 20
+    phase["requirements"][0]["counterpart_files"] = ["src/a"]
+    _write_manifest(repo, data)
+    assert sg(repo, ["check-phase", "p"])[0] == 0
+    # Binding requirement change MUST trigger drift and require amend-phase
     phase["requirements"][0]["summary"] = "Revised"
     _write_manifest(repo, data)
     code, drift = sg(repo, ["close-phase", "p"])
@@ -107,75 +115,56 @@ def test_contract_revision_and_evidence(repo):
     assert sg(repo, ["close-phase", "p"])[0] == 1
 
 
-def test_blind_then_compare(repo):
-    plan = repo / ".specgate/plan.md"
-    plan.parent.mkdir()
-    plan.write_text("## Phase p: Title\n- Blind-Review: true\n- Gate: `true`\n### REQ-1: Private criterion\n")
-    assert sg(repo, ["compile-manifest", str(plan), "--no-vale"])[0] == 0
-    assert sg(repo, ["init", "cold", "--manifest", ".specgate/contracts.json"])[0] == 0
-    _, start = sg(repo, ["start-phase", "p"])
-    assert sg(repo, ["check-phase", "p"])[0] == 0
-    packet = ["review-packet", "p"]
-    _, cold = sg(repo, packet)
-    assert cold["stage"] == "blind"
-    assert "Private criterion" not in (repo / cold["packet_file"]).read_text()
-    obs = plan.with_suffix(".json")
-    obs.write_text(json.dumps({"reviewed_sha": "old", "observations": "No changes"}))
-    assert sg(repo, packet + ["--observations", str(obs)])[0] == 1
-    obs.write_text(json.dumps({"reviewed_sha": start["start_sha"], "observations": "No changes"}))
-    _, full = sg(repo, packet + ["--observations", str(obs)])
-    text = (repo / full["packet_file"]).read_text()
-    assert "Private criterion" in text and "No changes" in text
-    report = repo / full["expected_review_json"]
-    body = {"phase_id": "p", "reviewed_sha": start["start_sha"], "contract_hash": start["contract_hash"],
-            "findings": [], "traceability": [{"req_id": "REQ-1", "status": "MISSING"}]}
-    report.write_text(json.dumps(body))
-    accept = ["accept-review", "p", str(report)]
-    assert sg(repo, accept)[0] == 2
-    body.update(blind_comparison="Matches existing heading")
-    body["traceability"] = [{"req_id": "REQ-1", "status": "PASS",
-                            "evidence": {"implementation": ["README.md:1"], "observed_behavior": "Heading"}}]
-    body["findings"] = [{"severity": "low", "id": "F1", "file": "README.md:1", "issue": "Heading typo"}]
-    report.write_text(json.dumps(body))
-    assert sg(repo, accept)[0] == 0
-    (repo / "README.md").write_text("# Updated\n")
-    _git(repo, "commit", "-qam", "polish")
-    body["reviewed_sha"] = _git(repo, "rev-parse", "HEAD")
-    obs.write_text(json.dumps({"reviewed_sha": body["reviewed_sha"], "observations": "New heading"}))
-    assert sg(repo, ["check-phase", "p"])[0] == 0
-    assert sg(repo, packet + ["--observations", str(obs)])[0] == 0
-    assert sg(repo, ["close-phase", "p", "--verify-polish"])[0] == 1
-    body.update(blind_comparison="No implementation", recommendation_conflict="Remove vs preserve")
-    report.write_text(json.dumps(body))
-    assert sg(repo, accept)[1]["progress"]["pause"]
+def test_disjoint_blockers_do_not_false_stall_pause(repo):
+    """Fixing one blocker and finding a different blocker each round must not trigger stall pause."""
+    _write_manifest(repo, {
+        "phases": [{"id": "p1", "strict_gate_cmd": "true", "requirements": [{"id": "REQ-1", "summary": "Work"}]}],
+    })
+    assert sg(repo, ["init", "stall", "--manifest", ".specgate/contracts.json"])[0] == 0
+    _, st = sg(repo, ["start-phase", "p1"])
+    (repo / "a.ts").write_text("export const x = 0;\n")
+    _git(repo, "add", "a.ts")
+    _git(repo, "commit", "-qm", "init a")
+    for idx in (1, 2, 3):
+        (repo / "a.ts").write_text(f"export const x = {idx};\n")
+        _git(repo, "commit", "-qam", f"fix {idx}")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        code_p, pkt = sg(repo, ["review-packet", "p1"])
+        assert code_p == 0, pkt
+        rev = repo / pkt["expected_review_json"]
+        rev.write_text(json.dumps({
+            "phase_id": "p1",
+            "contract_hash": pkt["contract_hash"],
+            "reviewed_sha": pkt["reviewed_sha"],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS",
+                              "evidence": {"implementation": ["a.ts:1"], "observed_behavior": "Exported"}}],
+            "findings": [{"id": f"F{idx}", "blocker_key": f"bug-{idx}", "severity": "high",
+                          "file": "a.ts:1", "issue": f"Distinct bug {idx}"}],
+        }))
+        _, acc = sg(repo, ["accept-review", "p1", str(rev)])
+        assert acc["progress"]["stalled"] == 0
+        assert acc["progress"]["pause"] is False
 
-
-def test_fast_gate_and_post_handoff(repo):
-    plan = repo / ".specgate/plan.md"
-    plan.parent.mkdir()
-    plan.write_text("## Phase p1: Core\n- Fast-Gate: `test -f a.go`\n- Gate: `true`\n### REQ-1: Export A\n")
-    assert sg(repo, ["compile-manifest", str(plan), "--no-vale"])[0] == 0
-    assert sg(repo, ["init", "quick", "--manifest", ".specgate/contracts.json"])[0] == 0
-    assert sg(repo, ["start-phase", "p1"])[0] == 0
-    quick = ["check-phase", "p1", "--fast"]
-    assert sg(repo, quick)[0] == 1
-    (repo / "a.go").write_text("package a\nfunc A() {}\n")
-    _git(repo, "add", "a.go")
-    _git(repo, "commit", "-qm", "export A")
-    assert sg(repo, quick)[0] == 0
-    assert sg(repo, ["review-packet", "p1"])[0] == 1
-    feedback = ["feedback", "p1", "--type", "false-positive", "--category", "lint",
-                "--note", "Flagged valid export", "--check", "lint", "--requirement"]
-    assert sg(repo, feedback + ["REQ-1"])[0] == 1
-    assert sg(repo, ["check-phase", "p1"])[0] == 0
-    assert _review_and_close(repo, "p1")[0] == 0
-    assert sg(repo, feedback + ["unknown"])[0] == 1
-    assert sg(repo, feedback + ["REQ-1"])[0] == 0
-    outcomes = sg(repo, ["retro"])[1]["outcomes"]
-    assert outcomes["counts"] == {"false-positive": 1}
-    assert outcomes["feedback"][0]["end_sha"] == _git(repo, "rev-parse", "HEAD")
-    assert "investigate noise" in outcomes["checks"]["lint"]["recommendations"][0]
-    assert "Flagged valid export" in sg(repo, ["retro", "--markdown"])[1]["_raw"]
+    # Now repeat the same blocker key across two consecutive rounds -> stalled reaches 2 and pauses
+    for idx in (4, 5):
+        (repo / "a.ts").write_text(f"export const x = {idx};\n")
+        _git(repo, "commit", "-qam", f"stall {idx}")
+        assert sg(repo, ["check-phase", "p1"])[0] == 0
+        code_p, pkt = sg(repo, ["review-packet", "p1"])
+        assert code_p == 0, pkt
+        rev = repo / pkt["expected_review_json"]
+        rev.write_text(json.dumps({
+            "phase_id": "p1",
+            "contract_hash": pkt["contract_hash"],
+            "reviewed_sha": pkt["reviewed_sha"],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS",
+                              "evidence": {"implementation": ["a.ts:1"], "observed_behavior": "Exported"}}],
+            "findings": [{"id": f"F{idx}", "blocker_key": "bug-3", "severity": "high",
+                          "file": "a.ts:1", "issue": "Still bug 3"}],
+        }))
+        _, acc = sg(repo, ["accept-review", "p1", str(rev)])
+    assert acc["progress"]["stalled"] == 2
+    assert acc["progress"]["pause"] is True
 
 
 def test_final_build_becomes_required_on_deferral(repo):

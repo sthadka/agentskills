@@ -67,7 +67,7 @@ flowchart TD
    ```bash
    python3 <skill-dir>/sg.py compile-manifest plan.md --out .specgate/contracts.json
    ```
-   Keep working plans in `.specgate/<plan>-plan.md`. Edit pending phase contents freely; preserve phase IDs and order. The active phase, global manifest settings and thresholds are pinned. On drift, restore the original or show the user the exact changes and proposed digest. **Never approve your own amendment.** Only after explicit user approval run `sg.py amend-phase P --approve <proposed-hash> --reason "<decision>"`, then repeat verification and review even at unchanged HEAD. This records consent, not authentication. Use the same procedure to adopt an older active phase without a digest.
+   Keep working plans in `.specgate/<plan>-plan.md`. Edit pending phase contents and non-binding hygiene metadata (`Ignore-Dirty:`, `Asset-Globs:`, `Test-Harness:`, `Counterparts:`, `Max-Files:`, `Spec-Ref:`) freely; preserve phase IDs and order. The active phase's binding contract (`Gate:`, requirements/invariants, thresholds, `Build-Gate:`) is pinned — on drift, restore the original or get explicit user approval before running `sg.py amend-phase P --approve <proposed-hash> --reason "<decision>"` (never self-approve; invalidates prior verification/review).
 6. Dry-run each phase's `Gate:` baseline BEFORE editing so pre-existing legacy suite failures or unscoped whole-repo runners are caught in Step 0 (not after implementation):
    ```bash
    python3 <skill-dir>/sg.py check-gate --all
@@ -93,7 +93,6 @@ python3 .specgate/sg.py start-phase <phase-id>
 - Iterate with targeted local tests and run code formatters (e.g. `gofmt`, `prettier`, `ruff format`) before committing, then commit cleanly and run `sg.py check-phase` once before `sg.py review-packet`.
 
 ### Step 3: Run Hard-Fail Mechanical Gate
-For slow gates, declare `Fast-Gate:` with a cheap command and use `check-phase P --fast` during implementation. It never grants verification credit. Baseline `check-gate --all` reuses identical expanded commands within one invocation.
 ```bash
 # Optional pre-commit dry-run against working tree (does not pin checked_sha):
 python3 .specgate/sg.py check-phase <phase-id> --working-tree
@@ -111,7 +110,6 @@ python3 .specgate/sg.py check-phase <phase-id>
 Exceeding `max_files`, regressing `gate_duration_sec` by `>2×` or `>+15s` vs. a prior run of the same `Gate:`, or modifying a non-test package absent from a scoped `Gate:` (`uncovered_gate_packages`; set `Gate-Coverage: targeted` in `plan.md` to opt out for intentionally targeted gates, or pass `--strict-gate-coverage` to hard-fail) emits a **warning** in `check-phase` that is forwarded into `review-packet` for elevated scrutiny.
 
 ### Step 4: Targeted Fresh-Context Review (Powered by `reviewer` Skill)
-For high-risk changes optionally set `Blind-Review: true` before start. If `review-packet` returns `stage: blind`, give a fresh reviewer **only** that packet. Save its JSON under `.specgate/`, rerun `review-packet P --observations <json>` and use the full packet below. Require `blind_comparison` at each new HEAD; no polish shortcut.
 ```bash
 python3 .specgate/sg.py review-packet <phase-id>
 # Optional custom path: --out <path> (alias --write-file)
@@ -129,7 +127,7 @@ Spawn a **fresh, read-only reviewer subagent** with zero implementation history,
 | **omp** | `task` tool with `agent: "reviewer"`, narrow `solutionSpace` (e.g. `"targeted N-file phase diff audit"` on Round 1 or `"verify N-file delta for F1-F2"` on Round 2+ so small diffs stay ~1–2 min; if a small-delta reviewer stalls >5m, kill and re-spawn with narrower scope), task = `"Read <packet_file>, apply skill://reviewer in targeted phase-diff mode, and write the JSON report to <expected_review_json> via python3 json.dumps (do not re-run the full mechanical gate suite already green at HEAD)."` |
 | **Claude Code** | `Agent` tool (fresh context, read-only on source), task = same instruction |
 
-If the reviewer cannot write files, request the complete report in its reply and serialize the returned fields unchanged. If JSON output is restricted, request every field as text, including structured evidence and any blind comparison. Do not infer missing verdicts, fill evidence gaps or grant write access. Ask the reviewer for missing fields.
+If the reviewer cannot write files, request the complete report in its reply and serialize the returned fields unchanged. If JSON output is restricted, request every field as text, including structured evidence. Do not infer missing verdicts, fill evidence gaps, or grant write access.
 
 ### Step 5: Enforce Review Gate & Class-Wide Sibling Sweep
 ```bash
@@ -152,9 +150,6 @@ python3 .specgate/sg.py deferred --markdown
 ```
 - **Diagnostic mode (optional):** Pass `--diag` to `sg.py init` (or set `SPECGATE_DIAG=1`) to passively log gate transitions to `.specgate/<plan>/events.jsonl`. Record qualitative friction with `sg.py note "<msg>" --scope generic|repo` only when real misses occur, and run `sg.py retro --markdown` at plan close to separate generic `specgate` improvements from local `.specgate/checks/` candidates.
 `close-phase` enforces `checked_sha == reviewed_sha == HEAD` and no uncommitted changes to phase or unacknowledged files, marks the phase `closed`, unlocks `next_phase`, and surfaces the **Accepted Medium/Low Follow-Up Ledger** (`accepted_followups` per phase, plus `deferred_followup_ledger` across the plan when the final phase closes). When a phase already passed review (`0` Critical/High) at `prev_sha`, `close-phase <phase-id> --verify-polish` (alias `--amend-close`) verifies a small (`<= 3` files) Medium/Low polish commit via `check-phase` + `sibling_sweep` and updates `end_sha` without a full second LLM review round. On multi-phase plans, once `all_phases_closed: true`, do a quick `git diff <base_sha>..HEAD --stat` cross-phase seam check to confirm every new RPC/DTO/export has a real end-user consumer before merging. Use `sg.py status --markdown` or `sg.py deferred [--markdown]` at handoff to review remaining polish items without grepping JSON files.
-
-### After handoff
-When new evidence arrives, run `sg.py feedback P --type escaped-defect --requirement R --category missing-boundary --note "Observed behavior"` (use `--plan` for older plans). Feedback works without diagnostics. Attribute a `caught-defect`, `duplicate-check`, `false-positive` or `ineffective-check` to `--check <repo-relative-script>` when supported by evidence. `retro --markdown` compares recorded results with internal review and timing data when diagnostics were enabled. Missing feedback does not establish success. Propose harness changes separately for independent approval. Never retire a safeguard for infrequent firing alone.
 
 ### Shared Worktree Resilience (Unrelated Dirty Files)
 When operating in a shared worktree containing unrelated uncommitted work from the user or another agent:
