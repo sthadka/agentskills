@@ -2833,6 +2833,22 @@ class TestFeedbackImprovements:
         assert code_c2_ok == 0
         assert chk2_ok["checks"]["final_build"]["passed"] is True
 
+        # Test-only delta after final_build passed -> skips final_build (even with ALLOW_BUILD unset!)
+        (repo / "b_test.go").write_text("package b\n")
+        _git(repo, "add", "b_test.go")
+        _git(repo, "commit", "-q", "-m", "test-only polish")
+        code_c2_skip, chk2_skip = sg(repo, ["check-phase", "p2"])
+        assert code_c2_skip == 0
+        assert chk2_skip["checks"]["final_build"]["skipped_test_only_delta"] is True
+
+        # Production file change invalidates skip -> final_build runs again and fails when ALLOW_BUILD unset
+        (repo / "b.go").write_text("package b\nfunc Second() int { return 3 }\n")
+        _git(repo, "add", "b.go")
+        _git(repo, "commit", "-q", "-m", "prod change")
+        code_c2_rerun, chk2_rerun = sg(repo, ["check-phase", "p2"])
+        assert code_c2_rerun == 1
+        assert chk2_rerun["checks"]["final_build"]["passed"] is False
+
     def test_counterpart_file_fix_clears_untouched_finding(self, repo: Path):
         """A finding on a counterpart_files entry is cleared when another counterpart_files entry is modified in the delta."""
         (repo / "plan.md").write_text(

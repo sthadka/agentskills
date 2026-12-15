@@ -2688,30 +2688,64 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
         state["phases"].get(ph["id"], {}).get("status") not in ("closed", "deferred")
         for ph in manifest["phases"][idx + 1:]
     )
+    final_build_verified_sha = ""
+    final_build_verified_cmd = ""
     if final_build_raw and is_final_phase:
         fb_cmd = _expand_gate_cmd(final_build_raw)
-        norm_fb = _norm_cmd(fb_cmd)
-        if norm_fb in cmd_cache:
-            r_fb = cmd_cache[norm_fb]
+        prev_fb_sha = str(pstate.get("final_build_passed_sha", "") or "").strip()
+        prev_fb_cmd = str(pstate.get("final_build_cmd", "") or "").strip()
+        cur_head = _head_sha(root)
+        skip_fb = False
+        if not getattr(args, "working_tree", False) and prev_fb_sha and prev_fb_cmd == fb_cmd:
+            if prev_fb_sha == cur_head:
+                skip_fb = True
+            else:
+                anc_fb = subprocess.run(
+                    ["git", "merge-base", "--is-ancestor", prev_fb_sha, cur_head],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                )
+                if anc_fb.returncode == 0:
+                    fb_delta = _committed_changed_files(root, prev_fb_sha)
+                    if fb_delta and all(_is_test_file(f, test_globs) for f in fb_delta):
+                        skip_fb = True
+        if skip_fb:
+            checks["final_build"] = {
+                "cmd": fb_cmd,
+                "exit_code": 0,
+                "passed": True,
+                "skipped_test_only_delta": True,
+                "verified_at_sha": prev_fb_sha,
+            }
+            final_build_verified_sha = prev_fb_sha
+            final_build_verified_cmd = fb_cmd
         else:
-            r_fb = _run(fb_cmd, cwd=root)
-            cmd_cache[norm_fb] = r_fb
-        checks["final_build"] = {
-            "cmd": fb_cmd,
-            "exit_code": r_fb.returncode,
-            "passed": r_fb.returncode == 0,
-        }
-        if r_fb.returncode != 0:
-            excerpt, log_rel = _format_failure_output(
-                r_fb.stdout, r_fb.stderr, gate_log_path, root, f"final_build: {fb_cmd}", max_lines=20
-            )
-            failures.append({
-                "check": "final_build",
+            norm_fb = _norm_cmd(fb_cmd)
+            if norm_fb in cmd_cache:
+                r_fb = cmd_cache[norm_fb]
+            else:
+                r_fb = _run(fb_cmd, cwd=root)
+                cmd_cache[norm_fb] = r_fb
+            checks["final_build"] = {
                 "cmd": fb_cmd,
                 "exit_code": r_fb.returncode,
-                "output_tail": excerpt,
-                "log_file": log_rel,
-            })
+                "passed": r_fb.returncode == 0,
+            }
+            if r_fb.returncode == 0:
+                final_build_verified_sha = cur_head
+                final_build_verified_cmd = fb_cmd
+            else:
+                excerpt, log_rel = _format_failure_output(
+                    r_fb.stdout, r_fb.stderr, gate_log_path, root, f"final_build: {fb_cmd}", max_lines=20
+                )
+                failures.append({
+                    "check": "final_build",
+                    "cmd": fb_cmd,
+                    "exit_code": r_fb.returncode,
+                    "output_tail": excerpt,
+                    "log_file": log_rel,
+                })
     # 7d. Project-specific executable checks (.specgate/checks/* + optional manifest checks_dir)
     check_dir_specs: list[str] = [f"{SPECGATE_DIR}/checks"]
     raw_cdirs = manifest.get("checks_dir")
@@ -2823,6 +2857,9 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
         pstate["last_warnings"] = warnings
         if r_strict.returncode == 0:
             pstate["gate_duration_sec"] = strict_dur
+        if final_build_verified_sha:
+            pstate["final_build_passed_sha"] = final_build_verified_sha
+            pstate["final_build_cmd"] = final_build_verified_cmd
         if passed:
             pstate["last_gate_summary"] = {
                 "cmd": strict_cmd,
