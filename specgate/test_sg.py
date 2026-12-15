@@ -73,6 +73,19 @@ def test_contract_revision_and_evidence(repo):
     body = {"phase_id": "p", "reviewed_sha": start["start_sha"], "contract_hash": start["contract_hash"],
             "findings": [], "traceability": [{"req_id": "R", "status": "PASS", "evidence": ev}]}
     accept = ["accept-review", "p", str(report)]
+    (repo / "src").mkdir()
+    (repo / "src/a").write_text("source\n")
+    _git(repo, "add", "src/a")
+    _git(repo, "commit", "-qm", "add evidence tree")
+    body["reviewed_sha"] = _git(repo, "rev-parse", "HEAD")
+    assert sg(repo, ["check-phase", "p"])[0] == 0
+    ev.update(implementation=["src/a:1"], verification=["src:1"])
+    report.write_text(json.dumps(body))
+    assert sg(repo, accept)[0] == 2
+    del ev["verification"]
+    ev["implementation"] = ["src:1"]
+    report.write_text(json.dumps(body))
+    assert sg(repo, accept)[0] == 2
     for refs in ([], ["missing:1"], ["README.md:1-2"], ["README.md:2-1"], ["../README.md:1"]):
         ev["implementation"] = refs
         report.write_text(json.dumps(body))
@@ -119,6 +132,19 @@ def test_blind_then_compare(repo):
     report.write_text(json.dumps(body))
     accept = ["accept-review", "p", str(report)]
     assert sg(repo, accept)[0] == 2
+    body.update(blind_comparison="Matches existing heading")
+    body["traceability"] = [{"req_id": "REQ-1", "status": "PASS",
+                            "evidence": {"implementation": ["README.md:1"], "observed_behavior": "Heading"}}]
+    body["findings"] = [{"severity": "low", "id": "F1", "file": "README.md:1", "issue": "Heading typo"}]
+    report.write_text(json.dumps(body))
+    assert sg(repo, accept)[0] == 0
+    (repo / "README.md").write_text("# Updated\n")
+    _git(repo, "commit", "-qam", "polish")
+    body["reviewed_sha"] = _git(repo, "rev-parse", "HEAD")
+    obs.write_text(json.dumps({"reviewed_sha": body["reviewed_sha"], "observations": "New heading"}))
+    assert sg(repo, ["check-phase", "p"])[0] == 0
+    assert sg(repo, packet + ["--observations", str(obs)])[0] == 0
+    assert sg(repo, ["close-phase", "p", "--verify-polish"])[0] == 1
     body.update(blind_comparison="No implementation", recommendation_conflict="Remove vs preserve")
     report.write_text(json.dumps(body))
     assert sg(repo, accept)[1]["progress"]["pause"]
@@ -150,6 +176,21 @@ def test_fast_gate_and_post_handoff(repo):
     assert outcomes["feedback"][0]["end_sha"] == _git(repo, "rev-parse", "HEAD")
     assert "investigate noise" in outcomes["checks"]["lint"]["recommendations"][0]
     assert "Flagged valid export" in sg(repo, ["retro", "--markdown"])[1]["_raw"]
+
+
+def test_final_build_becomes_required_on_deferral(repo):
+    phases = [{"id": name, "strict_gate_cmd": "true", "requirements": [{"id": name, "summary": name}]}
+              for name in ("one", "two")]
+    _write_manifest(repo, {"phases": phases, "final_build_cmd": "false"})
+    assert sg(repo, ["init", "build", "--manifest", ".specgate/contracts.json"])[0] == 0
+    assert sg(repo, ["start-phase", "one"])[0] == 0
+    assert sg(repo, ["check-phase", "one"])[0] == 0
+    assert sg(repo, ["defer-phase", "two", "--reason", "No longer needed"])[0] == 0
+    code, drift = sg(repo, ["review-packet", "one"])
+    assert code == 1
+    assert sg(repo, ["amend-phase", "one", "--approve", drift["proposed"], "--reason", "Build now"])[0] == 0
+    code, check = sg(repo, ["check-phase", "one"])
+    assert code == 1 and not check["checks"]["final_build"]["passed"]
 
 
 @pytest.fixture
@@ -1267,6 +1308,15 @@ class TestFeedbackImprovements:
         code, pkt2 = sg(repo, ["review-packet", "p1"])
         assert code == 0
         assert any(w.get("check") == "unprocessed_review" for w in pkt2["warnings"])
+        skipped = json.loads(rev.read_text())
+        for version in (3, 4):
+            skipped["reviewed_sha"] = _git(repo, "rev-parse", "HEAD")
+            rev.write_text(json.dumps(skipped))
+            (repo / "src/a.ts").write_text(f"export const ok = {version};\n")
+            _git(repo, "commit", "-qam", "another attempt")
+            assert sg(repo, ["check-phase", "p1"])[0] == 0
+            code, result = sg(repo, ["review-packet", "p1"])
+        assert code == 1 and result["progress"]["persistent"] == ["src/a.ts:Bug"]
 
     def test_review_packet_delta_context_on_fix_cycle_and_rebase_fallback(self, repo: Path):
         _write_manifest(repo, {

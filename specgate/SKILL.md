@@ -129,6 +129,8 @@ Spawn a **fresh, read-only reviewer subagent** with zero implementation history,
 | **omp** | `task` tool with `agent: "reviewer"`, narrow `solutionSpace` (e.g. `"targeted N-file phase diff audit"` on Round 1 or `"verify N-file delta for F1-F2"` on Round 2+ so small diffs stay ~1–2 min; if a small-delta reviewer stalls >5m, kill and re-spawn with narrower scope), task = `"Read <packet_file>, apply skill://reviewer in targeted phase-diff mode, and write the JSON report to <expected_review_json> via python3 json.dumps (do not re-run the full mechanical gate suite already green at HEAD)."` |
 | **Claude Code** | `Agent` tool (fresh context, read-only on source), task = same instruction |
 
+If the reviewer cannot write files, request the complete report in its reply and serialize the returned fields unchanged. If JSON output is restricted, request every field as text, including structured evidence and any blind comparison. Do not infer missing verdicts, fill evidence gaps or grant write access. Ask the reviewer for missing fields.
+
 ### Step 5: Enforce Review Gate & Class-Wide Sibling Sweep
 ```bash
 python3 .specgate/sg.py accept-review <phase-id> .specgate/<plan>/review-<phase-id>.json [--pretty]

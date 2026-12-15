@@ -616,7 +616,7 @@ def _committed_changed_files(root: Path, start_sha: str, no_renames: bool = Fals
 
 def _read_git_head_text(root: Path, rel_path: str, max_bytes: int = 2_000_000) -> str | None:
     r = subprocess.run(
-        ["git", "show", f"HEAD:{rel_path}"],
+        ["git", "cat-file", "blob", f"HEAD:{rel_path}"],
         cwd=root,
         capture_output=True,
     )
@@ -2099,9 +2099,20 @@ def _format_reject_triage_block(
     return "\n".join(lines)
 
 
+def _final_build_required(manifest, phase, state):
+    if not (manifest.get("final_build_cmd") or manifest.get("build_gate_cmd")):
+        return False
+    remaining = [p["id"] for p in manifest["phases"]
+                 if state["phases"][p["id"]]["status"] not in ("closed", "deferred")]
+    return remaining == [phase["id"]]
+
+
 def _contract_hash(manifest, phase, state):
     settings = {k: v for k, v in manifest.items() if k not in ("phases", "_source_plan", "_source_sha256")}
-    payload = [settings, phase, state["thresholds"]]
+    order = [p["id"] for p in manifest["phases"]]
+    if order != list(state["phases"]):
+        _fail("Phase IDs and order must match the initialized plan.")
+    payload = [settings, order, phase, state["thresholds"], _final_build_required(manifest, phase, state)]
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -2749,10 +2760,7 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
             })
     # 7c2. Optional plan-level final production build gate (runs once on the final active phase)
     final_build_raw = str(manifest.get("final_build_cmd") or manifest.get("build_gate_cmd") or "").strip()
-    is_final_phase = not any(
-        state["phases"].get(ph["id"], {}).get("status") not in ("closed", "deferred")
-        for ph in manifest["phases"][idx + 1:]
-    )
+    is_final_phase = _final_build_required(manifest, phase, state)
     final_build_verified_sha = ""
     final_build_verified_cmd = ""
     if final_build_raw and is_final_phase:
@@ -3068,6 +3076,10 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
                     for row in prev_trace
                     if isinstance(row, dict) and row.get("status") != "PASS"
                 ]
+                if (all(isinstance(f, dict) and f.get("severity") in VALID_SEVERITIES for f in prev_findings)
+                        and all(isinstance(row, dict) and isinstance(row.get("req_id"), str) for row in prev_trace)):
+                    _track_progress(pstate, {**prev_rev, "findings": prev_findings, "traceability": prev_trace},
+                                    phase, thresholds["max_medium"])
                 _record_finding_file_history(pstate, prev_findings)
                 _save_state(state, state_path)
                 phase_warnings.append({
@@ -3571,18 +3583,18 @@ def _check_pause(ps, head, limit):
               escalate_to_user=True, progress=ps["progress"])
 
 
-def _track_progress(ps, report, failed, limit):
+def _track_progress(ps, report, phase, limit):
     findings = report["findings"]
     mediums = sum(f["severity"].lower() == "medium" for f in findings)
     blockers = {str(f.get("blocker_key") or (_finding_file_path(f.get("file", "")) + ":" + str(f.get("issue", ""))))
                 for f in findings if f["severity"].lower() in ("critical", "high")
                 or (mediums > limit and f["severity"].lower() == "medium")}
-    blockers.update("req:" + rid for rid in failed)
+    passed = {r["req_id"] for r in report["traceability"] if r.get("status") == "PASS"}
+    blockers.update("req:" + r["id"] for r in phase["requirements"] if r["id"] not in passed)
     prior = ps.get("progress", {})
     previous = set(prior.get("blockers", []))
     seen = set(prior.get("seen", []))
     repeated = blockers & previous & set(prior.get("previous", []))
-    passed = {r["req_id"] for r in report["traceability"] if r["status"] == "PASS"}
     regressed = set(prior.get("passed", [])) - passed
     stalled = prior.get("stalled", 0) + 1 if previous and len(blockers) >= len(previous) else 0
     conflict = report.get("recommendation_conflict")
@@ -3718,7 +3730,7 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
 
     if report.get("recommendation_conflict"):
         reasons.append("Resolve contradictory review guidance.")
-    _track_progress(pstate, report, untraced + [r["req_id"] for r in non_pass_reqs], max_medium)
+    _track_progress(pstate, report, phase, max_medium)
     accepted = len(reasons) == 0
     if score is not None:
         pstate["last_score"] = score
@@ -4032,8 +4044,8 @@ def cmd_close_phase(args: argparse.Namespace) -> None:
     polish_check_failures: list[dict[str, Any]] = []
     prev_accepted_sha = str(pstate.get("last_accepted_sha") or pstate.get("reviewed_sha") or "").strip()
 
-    if phase.get("blind_review") and pstate.get("blind_sha") != head:
-        _fail("Blind review required for changed HEAD.")
+    if phase.get("blind_review") and verify_polish:
+        _fail("Blind phases require accepted comparison at HEAD; polish promotion is unavailable.")
     if verify_polish and not errors and (not pstate.get("review_pass") or pstate.get("reviewed_sha") != head):
         max_polish_files = int(getattr(args, "max_polish_files", 3))
         if not prev_accepted_sha:
@@ -4218,6 +4230,9 @@ def cmd_defer_phase(args: argparse.Namespace) -> None:
                 "Revert/move those commits or pass `--force` to defer anyway.",
                 exit_code=1,
             )
+    if _final_build_required(manifest, _phase, state) and any(
+            ps["status"] == "closed" for ps in state["phases"].values()):
+        _fail("Cannot defer the last phase with a required final build; complete it before closure.")
     pstate["status"] = "deferred"
     pstate["defer_reason"] = reason
     pstate["deferred_at"] = _now()
