@@ -94,6 +94,36 @@ def test_contract_revision_and_evidence(repo):
     assert sg(repo, ["close-phase", "p"])[0] == 1
 
 
+def test_blind_then_compare(repo):
+    plan = repo / ".specgate/plan.md"
+    plan.parent.mkdir()
+    plan.write_text("## Phase p: Title\n- Blind-Review: true\n- Gate: `true`\n### R: Private criterion\n")
+    assert sg(repo, ["compile-manifest", str(plan), "--no-vale"])[0] == 0
+    assert sg(repo, ["init", "cold", "--manifest", ".specgate/contracts.json"])[0] == 0
+    _, start = sg(repo, ["start-phase", "p"])
+    assert sg(repo, ["check-phase", "p"])[0] == 0
+    packet = ["review-packet", "p"]
+    _, cold = sg(repo, packet)
+    assert cold["stage"] == "blind"
+    assert "Private criterion" not in (repo / cold["packet_file"]).read_text()
+    obs = plan.with_suffix(".json")
+    obs.write_text(json.dumps({"reviewed_sha": "old", "observations": "No changes"}))
+    assert sg(repo, packet + ["--observations", str(obs)])[0] == 1
+    obs.write_text(json.dumps({"reviewed_sha": start["start_sha"], "observations": "No changes"}))
+    _, full = sg(repo, packet + ["--observations", str(obs)])
+    text = (repo / full["packet_file"]).read_text()
+    assert "Private criterion" in text and "No changes" in text
+    report = repo / full["expected_review_json"]
+    body = {"phase_id": "p", "reviewed_sha": start["start_sha"], "contract_hash": start["contract_hash"],
+            "findings": [], "traceability": [{"req_id": "R", "status": "MISSING"}]}
+    report.write_text(json.dumps(body))
+    accept = ["accept-review", "p", str(report)]
+    assert sg(repo, accept)[0] == 2
+    body.update(blind_comparison="No implementation", recommendation_conflict="Remove vs preserve")
+    report.write_text(json.dumps(body))
+    assert sg(repo, accept)[1]["progress"]["pause"]
+
+
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     r = tmp_path / "proj"
@@ -1371,6 +1401,9 @@ class TestFeedbackImprovements:
             _git(repo, "commit", "-q", "-m", f"c{i}")
             assert sg(repo, ["check-phase", "p1"])[0] == 0
             code_p, pkt = sg(repo, ["review-packet", "p1"])
+            if i == 4:
+                assert code_p == 1 and pkt["progress"]["persistent"] == ["req:REQ-1"]
+                code_p, pkt = sg(repo, ["review-packet", "p1", "--force-cycle"])
             assert code_p == 0
             rev = repo / pkt["expected_review_json"]
             rev.write_text(json.dumps({

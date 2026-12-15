@@ -110,6 +110,7 @@ python3 .specgate/sg.py check-phase <phase-id>
 Exceeding `max_files`, regressing `gate_duration_sec` by `>2×` or `>+15s` vs. a prior run of the same `Gate:`, or modifying a non-test package absent from a scoped `Gate:` (`uncovered_gate_packages`; set `Gate-Coverage: targeted` in `plan.md` to opt out for intentionally targeted gates, or pass `--strict-gate-coverage` to hard-fail) emits a **warning** in `check-phase` that is forwarded into `review-packet` for elevated scrutiny.
 
 ### Step 4: Targeted Fresh-Context Review (Powered by `reviewer` Skill)
+For high-risk changes optionally set `Blind-Review: true` before start. If `review-packet` returns `stage: blind`, give a fresh reviewer **only** that packet. Save its JSON under `.specgate/`, rerun `review-packet P --observations <json>` and use the full packet below. Require `blind_comparison` at each new HEAD; no polish shortcut.
 ```bash
 python3 .specgate/sg.py review-packet <phase-id>
 # Optional custom path: --out <path> (alias --write-file)
@@ -133,6 +134,7 @@ python3 .specgate/sg.py accept-review <phase-id> .specgate/<plan>/review-<phase-
 ```
 - **Exit `0`:** `0` Critical, `0` High, `<= max_medium` Medium, `100%` requirements `PASS`, and `reviewed_sha == HEAD` (records any accepted Medium/Low items into the follow-up ledger). Proceed to Step 6.
 - **Exit `1`:** Emits a concise `[HIGH] F1 file:line — issue` triage summary (to `stderr` by default, or `stdout` with `--pretty`, plus `triage_summary` at the top of the JSON so findings never truncate) alongside `blocking_findings` and **`sibling_sweep`** (saved to `sibling-sweep-<phase-id>.json`). Fix **all** Critical, High, and trivial Medium findings + sibling instances in **one batched commit** before returning to Step 3 — `review-packet` hard-fails if any prior blocking finding's file is untouched (pass `--ack-untouched ID=reason` only if fixed in another file or false positive).
+  - Inspect `progress.regressed` and `reopened` for regressions and diagnose repeated mechanical failures before retrying. Reuse stable `blocker_key` values across reviews. A blocker surviving two fixes, two rounds without fewer blockers, or a reviewer-reported `recommendation_conflict` pauses review. Diagnose the cause, resolve conflicts with the user, then resume with `review-packet P --force-cycle` at the corrected HEAD.
   - **Cycle 3 pivot:** If `pivot_warning` fires (`repeat_files`), stop patching symptoms — re-read those files and `counterpart_files` from scratch (or dispatch a read-only `scout`) to diagnose the root cause.
   - **Cycle > `max_fix_cycles` (default `5`) hard stop:** `review-packet` exits `1` (`close-phase` stays blocked — never close with bugs). Present the triage payload to the user and pick one: (1) fresh-context fix handoff + `review-packet --force-cycle`, (2) split the stuck requirement into a follow-up phase in `plan.md`, or (3) resolve the spec conflict with the user + `review-packet --force-cycle`.
 
