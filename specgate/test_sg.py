@@ -44,6 +44,56 @@ def sg(repo: Path, args: list[str], env: dict[str, str] | None = None) -> tuple[
     return r.returncode, data
 
 
+def _review_and_close(repo, phase):
+    _, packet = sg(repo, ["review-packet", phase])
+    report = repo / packet["expected_review_json"]
+    ref = "a.go:2" if phase == "p1" else "c.go:2"
+    report.write_text(json.dumps({
+        "phase_id": phase, "reviewed_sha": packet["reviewed_sha"],
+        "contract_hash": packet["contract_hash"], "findings": [],
+        "traceability": [{"req_id": "REQ-" + phase[1:], "status": "PASS",
+                          "evidence": {"implementation": [ref], "observed_behavior": "Function exported"}}],
+    }))
+    assert sg(repo, ["accept-review", phase, str(report)])[0] == 0
+    return sg(repo, ["close-phase", phase])
+
+
+def test_contract_revision_and_evidence(repo):
+    phase = {"id": "p", "strict_gate_cmd": "true", "requirements": [{"id": "R", "summary": "Original"}]}
+    future = {"id": "q", "strict_gate_cmd": "true", "requirements": [{"id": "Q", "summary": "Next"}]}
+    data = {"phases": [phase, future]}
+    path = _write_manifest(repo, data)
+    assert sg(repo, ["init", "integrity", "--manifest", str(path)])[0] == 0
+    _, start = sg(repo, ["start-phase", "p"])
+    future["strict_gate_cmd"] = "false"
+    _write_manifest(repo, data)
+    assert sg(repo, ["check-phase", "p"])[0] == 0
+    report = repo / ".specgate/report.json"
+    ev = {"observed_behavior": "Heading present"}
+    body = {"phase_id": "p", "reviewed_sha": start["start_sha"], "contract_hash": start["contract_hash"],
+            "findings": [], "traceability": [{"req_id": "R", "status": "PASS", "evidence": ev}]}
+    accept = ["accept-review", "p", str(report)]
+    for refs in ([], ["missing:1"], ["README.md:1-2"], ["README.md:2-1"], ["../README.md:1"]):
+        ev["implementation"] = refs
+        report.write_text(json.dumps(body))
+        assert sg(repo, accept)[0] == 2
+    ev["implementation"] = ["README.md:1"]
+    report.write_text(json.dumps(body))
+    assert sg(repo, accept)[0] == 0
+    phase["requirements"][0]["summary"] = "Revised"
+    _write_manifest(repo, data)
+    code, drift = sg(repo, ["close-phase", "p"])
+    assert code == 1
+    assert sg(repo, ["start-phase", "p"])[0] == 1
+    amend = ["amend-phase", "p", "--reason", "Clarified scope", "--approve"]
+    assert sg(repo, amend + ["wrong"])[0] == 1
+    assert sg(repo, amend + [drift["proposed"]])[0] == 0
+    assert sg(repo, accept)[0] == 1
+    assert sg(repo, ["check-phase", "p"])[0] == 0
+    assert sg(repo, accept)[0] == 2
+    assert sg(repo, ["close-phase", "p"])[0] == 1
+
+
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     r = tmp_path / "proj"
@@ -333,9 +383,10 @@ class TestReviewGateAndPhaseLifecycle:
         # Even with a high float score (4.9), 1 High finding MUST FAIL and trigger sibling sweep!
         review_path.write_text(json.dumps({
             "phase_id": "phase-1",
+            "contract_hash": pkt["contract_hash"],
             "reviewed_sha": head1,
             "score": 4.9,
-            "traceability": [{"req_id": "REQ-A", "status": "PASS", "evidence": "src/handlers.ts:1"}],
+            "traceability": [{"req_id": "REQ-A", "status": "PASS", "evidence": {"implementation": ["src/handlers.ts:1"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [{
                 "id": "F1",
                 "severity": "high",
@@ -370,8 +421,9 @@ class TestReviewGateAndPhaseLifecycle:
         # Clean objective counts (0 crit/high, 0 med, 100% PASS) PASS even with omitted score!
         review_path.write_text(json.dumps({
             "phase_id": "phase-1",
+            "contract_hash": pkt["contract_hash"],
             "reviewed_sha": head2,
-            "traceability": [{"req_id": "REQ-A", "status": "PASS", "evidence": "src/handlers.ts:1-3"}],
+            "traceability": [{"req_id": "REQ-A", "status": "PASS", "evidence": {"implementation": ["src/handlers.ts:1-3"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [],
             "summary": "Clean.",
         }))
@@ -390,9 +442,10 @@ class TestReviewGateAndPhaseLifecycle:
         head3 = _git(repo, "rev-parse", "HEAD")
         review_path.write_text(json.dumps({
             "phase_id": "phase-1",
+            "contract_hash": pkt["contract_hash"],
             "reviewed_sha": head3,
             "score": 4.2,  # Lower telemetry float still passes when objective counts are clean!
-            "traceability": [{"req_id": "REQ-A", "status": "PASS", "evidence": "src/handlers.ts:1"}],
+            "traceability": [{"req_id": "REQ-A", "status": "PASS", "evidence": {"implementation": ["src/handlers.ts:1"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [],
             "summary": "Clean.",
         }))
@@ -560,8 +613,9 @@ class TestSharedWorktreeResilience:
         review_path = repo / pkt["expected_review_json"]
         review_path.write_text(json.dumps({
             "phase_id": "phase-1",
+            "contract_hash": pkt["contract_hash"],
             "reviewed_sha": pkt["reviewed_sha"],
-            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "src/widget.ts:1"}],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": {"implementation": ["src/widget.ts:1"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [],
             "summary": "Clean.",
         }))
@@ -653,8 +707,9 @@ class TestSharedWorktreeResilience:
         review_path = repo / pkt["expected_review_json"]
         review_path.write_text(json.dumps({
             "phase_id": "p1",
+            "contract_hash": pkt["contract_hash"],
             "reviewed_sha": pkt["reviewed_sha"],
-            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "src/core.ts:1"}],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": {"implementation": ["src/core.ts:1"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [],
             "summary": "Clean.",
         }))
@@ -859,9 +914,10 @@ class TestFeedbackImprovements:
         rev = repo / pkt["expected_review_json"]
         rev.write_text(json.dumps({
             "phase_id": "phase-1",
+            "contract_hash": pkt["contract_hash"],
             "reviewed_sha": pkt["reviewed_sha"],
             "score": 4.9,
-            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "a.txt:1"}],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": {"implementation": ["a.txt:1"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [],
             "summary": "Clean.",
         }))
@@ -992,8 +1048,9 @@ class TestFeedbackImprovements:
         rev = repo / pkt["expected_review_json"]
         rev.write_text(json.dumps({
             "phase_id": "p1",
+            "contract_hash": pkt["contract_hash"],
             "reviewed_sha": pkt["reviewed_sha"],
-            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "src/a.ts:1"}],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": {"implementation": ["src/a.ts:1"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [{
                 "id": "F1",
                 "severity": "high",
@@ -1139,8 +1196,9 @@ class TestFeedbackImprovements:
         rev = repo / pkt1["expected_review_json"]
         rev.write_text(json.dumps({
             "phase_id": "p1",
+            "contract_hash": pkt1["contract_hash"],
             "reviewed_sha": pkt1["reviewed_sha"],
-            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "src/a.ts:1"}],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": {"implementation": ["src/a.ts:1"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [{"id": "F1", "severity": "high", "issue": "Bug", "file": "src/a.ts:1"}],
             "summary": "Needs fix.",
         }))
@@ -1174,6 +1232,7 @@ class TestFeedbackImprovements:
         rev = repo / pkt1["expected_review_json"]
         rev.write_text(json.dumps({
             "phase_id": "p1",
+            "contract_hash": pkt1["contract_hash"],
             "reviewed_sha": pkt1["reviewed_sha"],
             "traceability": [{"req_id": "REQ-1", "status": "PARTIAL", "evidence": "a.ts:1"}],
             "findings": [{
@@ -1260,6 +1319,7 @@ class TestFeedbackImprovements:
         rev = repo / pkt1["expected_review_json"]
         rev.write_text(json.dumps({
             "phase_id": "p1",
+            "contract_hash": pkt1["contract_hash"],
             "reviewed_sha": pkt1["reviewed_sha"],
             "traceability": [{"req_id": "REQ-1", "status": "PARTIAL", "evidence": "a.ts:1"}],
             "findings": [
@@ -1315,6 +1375,7 @@ class TestFeedbackImprovements:
             rev = repo / pkt["expected_review_json"]
             rev.write_text(json.dumps({
                 "phase_id": "p1",
+                "contract_hash": pkt["contract_hash"],
                 "reviewed_sha": pkt["reviewed_sha"],
                 "traceability": [{"req_id": "REQ-1", "status": "PARTIAL", "evidence": "a.ts:1"}],
                 "findings": [{"id": "F1", "severity": "high", "file": "a.ts:1", "issue": f"Still broken {i}", "recommendation": "Fix root cause"}],
@@ -1450,9 +1511,10 @@ class TestFeedbackImprovements:
         rev = repo / pkt["expected_review_json"]
         rev.write_text(json.dumps({
             "phase_id": "p1",
+            "contract_hash": pkt["contract_hash"],
             "reviewed_sha": pkt["reviewed_sha"],
             "score": 4.7,
-            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "a.ts:1"}],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": {"implementation": ["a.ts:1"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [{
                 "id": "F1",
                 "severity": "medium",
@@ -1506,9 +1568,10 @@ class TestFeedbackImprovements:
         rev = repo / pkt["expected_review_json"]
         rev.write_text(json.dumps({
             "phase_id": "p1",
+            "contract_hash": pkt["contract_hash"],
             "reviewed_sha": pkt["reviewed_sha"],
             "modules_applied": ["C", "S", "U", "E", "T", "A", "P", "D", "TS"],
-            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "src/guard.ts:1"}],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": {"implementation": ["src/guard.ts:1"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [{
                 "id": "F1",
                 "severity": "medium",
@@ -1558,8 +1621,9 @@ class TestFeedbackImprovements:
         # R1 fails with F1 (high) + F2 (high) -> verify concise triage on stderr AND --pretty stdout
         rev1.write_text(json.dumps({
             "phase_id": "p1",
+            "contract_hash": pkt1["contract_hash"],
             "reviewed_sha": pkt1["reviewed_sha"],
-            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "up.go:2"}],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": {"implementation": ["up.go:2"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [
                 {
                     "id": "F1",
@@ -1601,9 +1665,10 @@ class TestFeedbackImprovements:
         _, pkt1_r2 = sg(repo, ["review-packet", "p1"])
         rev1.write_text(json.dumps({
             "phase_id": "p1",
+            "contract_hash": pkt1_r2["contract_hash"],
             "reviewed_sha": pkt1_r2["reviewed_sha"],
             "score": 4.6,
-            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "up.go:2"}],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": {"implementation": ["up.go:2"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [
                 {
                     "id": "M1",
@@ -1661,8 +1726,9 @@ class TestFeedbackImprovements:
         rev2 = repo / pkt2["expected_review_json"]
         rev2.write_text(json.dumps({
             "phase_id": "p2",
+            "contract_hash": pkt2["contract_hash"],
             "reviewed_sha": pkt2["reviewed_sha"],
-            "traceability": [{"req_id": "REQ-2", "status": "PASS", "evidence": "oidc.go:2"}],
+            "traceability": [{"req_id": "REQ-2", "status": "PASS", "evidence": {"implementation": ["oidc.go:2"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [{
                 "id": "F1",
                 "severity": "high",
@@ -1690,9 +1756,10 @@ class TestFeedbackImprovements:
         _, pkt2_r2 = sg(repo, ["review-packet", "p2"])
         rev2.write_text(json.dumps({
             "phase_id": "p2",
+            "contract_hash": pkt2_r2["contract_hash"],
             "reviewed_sha": pkt2_r2["reviewed_sha"],
             "score": 4.8,
-            "traceability": [{"req_id": "REQ-2", "status": "PASS", "evidence": "oidc.go:2"}],
+            "traceability": [{"req_id": "REQ-2", "status": "PASS", "evidence": {"implementation": ["oidc.go:2"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [{
                 "id": "M2",
                 "severity": "medium",
@@ -1855,9 +1922,10 @@ class TestFeedbackImprovements:
         rev = repo / pkt["expected_review_json"]
         rev.write_text(json.dumps({
             "phase_id": "p1",
+            "contract_hash": pkt["contract_hash"],
             "reviewed_sha": pkt["reviewed_sha"],
             "score": 4.7,
-            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "src/github.go:2"}],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": {"implementation": ["src/github.go:2"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [
                 {
                     "id": "M1",
@@ -1919,8 +1987,9 @@ class TestFeedbackImprovements:
         rev = repo / pkt["expected_review_json"]
         rev.write_text(json.dumps({
             "phase_id": "p1",
+            "contract_hash": pkt["contract_hash"],
             "reviewed_sha": pkt["reviewed_sha"],
-            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "f0.ts:1"}],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": {"implementation": ["f0.ts:1"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [],
             "summary": "Pass.",
         }))
@@ -2018,7 +2087,7 @@ class TestFeedbackImprovements:
         _git(repo, "add", "a.go")
         _git(repo, "commit", "-q", "-m", "p1")
         assert sg(repo, ["check-phase", "p1"])[0] == 0
-        assert sg(repo, ["close-phase", "p1", "--skip-review"])[0] == 0
+        assert _review_and_close(repo, "p1")[0] == 0
 
         # p2 has a DIFFERENT strict_gate_cmd taking 1.35s vs p1's 0.15s -> MUST NOT warn!
         assert sg(repo, ["start-phase", "p2"])[0] == 0
@@ -2035,8 +2104,9 @@ class TestFeedbackImprovements:
         rev = repo / pkt_r1["expected_review_json"]
         rev.write_text(json.dumps({
             "phase_id": "p2",
+            "contract_hash": pkt_r1["contract_hash"],
             "reviewed_sha": pkt_r1["reviewed_sha"],
-            "traceability": [{"req_id": "REQ-2", "status": "PASS", "evidence": "b.go:2"}],
+            "traceability": [{"req_id": "REQ-2", "status": "PASS", "evidence": {"implementation": ["b.go:2"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [{
                 "id": "F1",
                 "severity": "high",
@@ -2198,8 +2268,9 @@ class TestFeedbackImprovements:
         rev = repo / pkt1["expected_review_json"]
         rev.write_text(json.dumps({
             "phase_id": "p1",
+            "contract_hash": pkt1["contract_hash"],
             "reviewed_sha": pkt1["reviewed_sha"],
-            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "cmd.go:2"}],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": {"implementation": ["cmd.go:2"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [{
                 "id": "F1",
                 "severity": "high",
@@ -2247,8 +2318,9 @@ class TestFeedbackImprovements:
         rev = repo / pkt1["expected_review_json"]
         rev.write_text(json.dumps({
             "phase_id": "p1",
+            "contract_hash": pkt1["contract_hash"],
             "reviewed_sha": pkt1["reviewed_sha"],
-            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "src/a.ts:1"}],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": {"implementation": ["src/a.ts:1"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [
                 {
                     "id": "F1",
@@ -2309,8 +2381,9 @@ class TestFeedbackImprovements:
         rev = repo / pkt["expected_review_json"]
         rev.write_text(json.dumps({
             "phase_id": "p1",
+            "contract_hash": pkt["contract_hash"],
             "reviewed_sha": pkt["reviewed_sha"],
-            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "a.go:2"}],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": {"implementation": ["a.go:2"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [{
                 "id": "F1",
                 "severity": "high",
@@ -2332,8 +2405,9 @@ class TestFeedbackImprovements:
         _, pkt2 = sg(repo, ["review-packet", "p1"])
         rev.write_text(json.dumps({
             "phase_id": "p1",
+            "contract_hash": pkt2["contract_hash"],
             "reviewed_sha": pkt2["reviewed_sha"],
-            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "a.go:2"}],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": {"implementation": ["a.go:2"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [],
             "summary": "Clean.",
         }))
@@ -2405,8 +2479,9 @@ class TestFeedbackImprovements:
         rev = repo / pkt["expected_review_json"]
         rev.write_text(json.dumps({
             "phase_id": "p1",
+            "contract_hash": pkt["contract_hash"],
             "reviewed_sha": pkt["reviewed_sha"],
-            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "src/a.ts:2"}],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": {"implementation": ["src/a.ts:2"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [],
             "summary": "Clean.",
         }))
@@ -2473,8 +2548,9 @@ class TestFeedbackImprovements:
         rev = repo / pkt1["expected_review_json"]
         rev.write_text(json.dumps({
             "phase_id": "p1",
+            "contract_hash": pkt1["contract_hash"],
             "reviewed_sha": pkt1["reviewed_sha"],
-            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "src/a.ts:1"}],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": {"implementation": ["src/a.ts:1"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [{
                 "id": "F1",
                 "severity": "high",
@@ -2559,7 +2635,7 @@ class TestFeedbackImprovements:
         _git(repo, "add", "a.go")
         _git(repo, "commit", "-q", "-m", "p1")
         assert sg(repo, ["check-phase", "p1"])[0] == 0
-        assert sg(repo, ["close-phase", "p1", "--skip-review"])[0] == 0
+        assert _review_and_close(repo, "p1")[0] == 0
 
         # Cannot defer already closed phase
         assert sg(repo, ["defer-phase", "p1", "--reason", "too late"])[0] == 1
@@ -2581,7 +2657,7 @@ class TestFeedbackImprovements:
         assert sg(repo, ["defer-phase", "p3", "--reason", "abandon"])[0] == 1
 
         assert sg(repo, ["check-phase", "p3"])[0] == 0
-        code_cl3, cl3 = sg(repo, ["close-phase", "p3", "--skip-review"])
+        code_cl3, cl3 = _review_and_close(repo, "p3")
         assert code_cl3 == 0
         assert cl3["all_phases_closed"] is True
 
@@ -2665,8 +2741,9 @@ class TestFeedbackImprovements:
         rev = repo / pkt["expected_review_json"]
         rev.write_text(json.dumps({
             "phase_id": "p1",
+            "contract_hash": pkt["contract_hash"],
             "reviewed_sha": pkt["reviewed_sha"],
-            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "widget.ts:1"}],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": {"implementation": ["widget.ts:1"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [{
                 "id": "L1",
                 "severity": "low",
@@ -2750,8 +2827,9 @@ class TestFeedbackImprovements:
         rev = repo / pkt["expected_review_json"]
         rev.write_text(json.dumps({
             "phase_id": "p1",
+            "contract_hash": pkt["contract_hash"],
             "reviewed_sha": pkt["reviewed_sha"],
-            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": "app.ts:1"}],
+            "traceability": [{"req_id": "REQ-1", "status": "PASS", "evidence": {"implementation": ["app.ts:1"], "observed_behavior": "Requirement satisfied by cited implementation"}}],
             "findings": [{
                 "id": "M1",
                 "severity": "medium",
@@ -2817,7 +2895,7 @@ class TestFeedbackImprovements:
         pkt1_text = (repo / pkt1["packet_file"]).read_text()
         assert "docs/design-spec.md" in pkt1_text
         assert "`docs/design-spec.md:10-45`" in pkt1_text
-        assert sg(repo, ["close-phase", "p1", "--skip-review"])[0] == 0
+        assert _review_and_close(repo, "p1")[0] == 0
 
         # Phase 2 IS final -> Build-Gate MUST run and hard-fail when ALLOW_BUILD != 1!
         assert sg(repo, ["start-phase", "p2"])[0] == 0
@@ -2876,6 +2954,7 @@ class TestFeedbackImprovements:
 
         review_path = repo / pkt1["expected_review_json"]
         review_path.write_text(json.dumps({
+            "contract_hash": pkt1["contract_hash"],
             "reviewed_sha": sha1,
             "traceability": [{"req_id": "REQ-1", "status": "PARTIAL", "evidence": "missing data-hoisted"}],
             "findings": [{

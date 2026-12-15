@@ -44,6 +44,8 @@ Pass/fail is determined **strictly by discrete counts** — never by uncalibrate
 | Criterion | Required to Pass |
 |---|---|
 | `reviewed_sha` | Exact match to `git rev-parse HEAD` |
+| `contract_hash` | Copy the active digest from the packet. |
+| `PASS` evidence | Object with nonempty `implementation` (`path:line` or `path:start-end` array at HEAD), `observed_behavior` (specific observation), and `verification` (same reference format for executable assertions where applicable). Identify a plausible broken implementation and explain what distinguishes it. |
 | `traceability` | Contains EVERY `req_id` in the phase manifest, ALL with status `"PASS"` |
 | `critical` findings | `0` |
 | `high` findings | `0` |

@@ -2091,6 +2091,50 @@ def _format_reject_triage_block(
     return "\n".join(lines)
 
 
+def _contract_hash(manifest, phase, state):
+    settings = {k: v for k, v in manifest.items() if k not in ("phases", "_source_plan", "_source_sha256")}
+    payload = [settings, phase, state["thresholds"]]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _require_contract(manifest, phase, state):
+    ps = state["phases"][phase["id"]]
+    if ps["status"] != "active":
+        _fail("Phase must be active.")
+    digest = _contract_hash(manifest, phase, state)
+    if ps.get("contract_hash") != digest:
+        _fail("Contract changed. Restore it or obtain approval for amend-phase.",
+              previous=ps.get("contract_hash"), proposed=digest)
+    return digest
+
+
+def cmd_amend_phase(args):
+    root = _repo_root()
+    state, path = _load_state(root, _resolve_plan_name(args))
+    manifest = _load_manifest(root / state["manifest"])
+    errors, _ = validate_manifest_data(manifest)
+    if errors:
+        _fail("Invalid amendment", errors=errors)
+    _, phase = _get_phase(manifest, args.phase_id)
+    ps = state["phases"][args.phase_id]
+    digest = _contract_hash(manifest, phase, state)
+    if (ps["status"] != "active" or digest == ps.get("contract_hash")
+            or args.approve != digest or not args.reason.strip()):
+        _fail("Approve the exact changed active contract with a reason.", proposed=digest)
+    history = ps.setdefault("amendments", [])
+    history.append({"previous": ps.get("contract_hash"), "approved": digest,
+                    "reason": args.reason, "at": _now(), "sha": _head_sha(root)})
+    # Keep the original diff boundary, dirty snapshot and absolute retry budget only.
+    for key in list(ps):
+        if key not in {"amendments", "start_sha", "started_at", "baseline_dirty", "status", "fix_cycles"}:
+            del ps[key]
+    ps.update(contract_hash=digest, execution_mode=phase.get("execution_mode", "direct"),
+              mechanical_pass=False, checked_clean=False, review_pass=False, checked_sha="",
+              reviewed_sha="", end_sha="", last_score=None, gate_duration_sec=None, last_warnings=[])
+    _save_state(state, path)
+    _out({"ok": True, "amendment": history[-1]})
+
+
 def cmd_start_phase(args: argparse.Namespace) -> None:
     root = _repo_root()
     state, state_path = _load_state(root, _resolve_plan_name(args))
@@ -2109,6 +2153,9 @@ def cmd_start_phase(args: argparse.Namespace) -> None:
     if pstate["status"] in ("closed", "deferred"):
         _fail(f"Phase '{args.phase_id}' is already {pstate['status']}.", exit_code=1)
     head = _head_sha(root)
+    if pstate["status"] == "active":
+        _require_contract(manifest, phase, state)
+    pstate["contract_hash"] = _contract_hash(manifest, phase, state)
     pstate["status"] = "active"
     if not pstate["start_sha"]:
         pstate["start_sha"] = head
@@ -2150,6 +2197,7 @@ def cmd_start_phase(args: argparse.Namespace) -> None:
         "max_files": phase.get("max_files", 15),
         "requirements": [r["id"] for r in phase["requirements"]],
         "checklist": checklist,
+        "contract_hash": pstate["contract_hash"],
         "carry_forward_invariants": carry_forward,
         "start_sha": pstate["start_sha"],
         "baseline_dirty_files": sorted((pstate.get("baseline_dirty") or {}).keys()),
@@ -2165,6 +2213,7 @@ def cmd_check_phase(args: argparse.Namespace) -> None:
 
     if pstate["status"] == "pending":
         _fail(f"Phase '{args.phase_id}' has not been started. Run `sg.py start-phase {args.phase_id}` first.", exit_code=1)
+    _require_contract(manifest, phase, state)
 
     dirty_info = _classify_dirty_files(
         root,
@@ -2938,6 +2987,7 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
             ignored_dirty_files=dirty_info["ignored"][:10],
             hint=hint,
         )
+    digest = _require_contract(manifest, phase, state)
     if not pstate.get("mechanical_pass") or pstate.get("checked_sha") != head:
         _fail(
             f"Mechanical gate has not passed at current HEAD ({head[:10]}). Run `sg.py check-phase {args.phase_id}` first.",
@@ -2960,7 +3010,7 @@ def cmd_review_packet(args: argparse.Namespace) -> None:
         try:
             prev_rev = json.loads(review_out_path.read_text())
             prev_sha = str(prev_rev.get("reviewed_sha", "")).strip()
-            if prev_sha and prev_sha != pstate.get("last_processed_review_sha", ""):
+            if prev_rev.get("contract_hash") == digest and prev_sha and prev_sha != pstate.get("last_processed_review_sha", ""):
                 if prev_sha == head:
                     _fail(
                         f"Unprocessed review report exists for current HEAD ({head[:10]}). "
@@ -3338,13 +3388,14 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
 {{
   "phase_id": "{args.phase_id}",
   "reviewed_sha": "{head}",
+  "contract_hash": "{digest}",
   "modules_applied": ["C", "S", "U", "E", "T", "A", "P", "D"],
   "score": 4.7,
   "traceability": [
     {{
       "req_id": "REQ-01",
       "status": "PASS | PARTIAL | MISSING",
-      "evidence": "path/to/file.ext:123 (producer) -> path/to/caller.ext:45 (consumer)"
+      "evidence": {{"implementation": ["src/file:12-14"], "verification": ["tests/file:43"], "observed_behavior": "What distinguishes the correct behavior from a plausible broken implementation"}}
     }}
   ],
   "findings": [
@@ -3380,6 +3431,7 @@ You are an **independent, read-only adversarial code reviewer** with ZERO prior 
         "ok": True,
         "phase": args.phase_id,
         "carry_forward_invariants": len(carry_forward),
+        "contract_hash": digest,
         "reviewed_sha": head,
         "start_sha": start_sha,
         "changed_files": len(changed),
@@ -3467,6 +3519,40 @@ def _run_sibling_sweep(root: Path, findings: list[dict[str, Any]], test_globs: l
     return sweep_results
 
 
+def _validate_trace(root, phase, trace, errors):
+    lengths = {}
+    seen = set()
+    expected = {r["id"] for r in phase["requirements"]}
+    for row in trace:
+        rid = row.get("req_id") if isinstance(row, dict) else None
+        if not isinstance(rid, str) or rid not in expected or rid in seen or row.get("status") not in VALID_REQ_STATUSES:
+            errors.append(f"Invalid or duplicate trace row: {rid}")
+            continue
+        seen.add(rid)
+        if row["status"] != "PASS":
+            continue
+        ev = row.get("evidence")
+        if not isinstance(ev, dict) or not isinstance(ev.get("observed_behavior"), str) or not ev["observed_behavior"].strip():
+            errors.append(f"{rid}: PASS requires observed_behavior")
+            continue
+        for field in ("implementation", "verification"):
+            refs = ev.get(field, [])
+            if not isinstance(refs, list) or (field == "implementation" and not refs):
+                errors.append(f"{rid}: invalid {field} references")
+                continue
+            for ref in refs:
+                match = re.fullmatch(r"([^:\n]+):(\d+)(?:-(\d+))?", ref) if isinstance(ref, str) else None
+                if not match or Path(match[1]).is_absolute() or ".." in Path(match[1]).parts:
+                    errors.append(f"{rid}: invalid reference {ref}")
+                    continue
+                path, start, end = match.groups()
+                if path not in lengths:
+                    text = _read_git_head_text(root, path)
+                    lengths[path] = len(text.splitlines()) if text else 0
+                if not 1 <= int(start) <= int(end or start) <= lengths[path]:
+                    errors.append(f"{rid}: missing or out-of-range HEAD evidence {ref}")
+
+
 def cmd_accept_review(args: argparse.Namespace) -> None:
     root = _repo_root()
     state, state_path = _load_state(root, _resolve_plan_name(args))
@@ -3491,7 +3577,10 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
     except json.JSONDecodeError as e:
         _fail(f"Review JSON invalid: {e}", exit_code=2)
 
+    digest = _require_contract(manifest, phase, state)
     schema_errors: list[str] = []
+    if not isinstance(report, dict) or report.get("contract_hash") != digest:
+        _fail("Missing or stale contract_hash", exit_code=2)
     if report.get("phase_id") != args.phase_id:
         schema_errors.append(f"phase_id mismatch: expected '{args.phase_id}', got '{report.get('phase_id')}'")
     rev_sha = str(report.get("reviewed_sha", "")).strip()
@@ -3504,8 +3593,10 @@ def cmd_accept_review(args: argparse.Namespace) -> None:
     findings = report.get("findings")
     if not isinstance(trace, list):
         schema_errors.append("'traceability' must be an array")
-    if not isinstance(findings, list):
-        schema_errors.append("'findings' must be an array")
+    else:
+        _validate_trace(root, phase, trace, schema_errors)
+    if not isinstance(findings, list) or any(not isinstance(f, dict) or str(f.get("severity")).lower() not in VALID_SEVERITIES for f in findings):
+        schema_errors.append("'findings' must be an array with valid severities")
     if schema_errors:
         _out({"ok": False, "schema_errors": schema_errors}, exit_code=2)
 
@@ -3847,6 +3938,7 @@ def cmd_close_phase(args: argparse.Namespace) -> None:
                 "(commit/stash own changes, or acknowledge unrelated shared-worktree files with `sg.py ignore-dirty <path>`)"
             )
 
+    _require_contract(manifest, phase, state)
     verify_polish = bool(getattr(args, "verify_polish", False))
     polished_followups: list[dict[str, Any]] = []
     polish_sweep: list[dict[str, Any]] = []
@@ -3946,9 +4038,8 @@ def cmd_close_phase(args: argparse.Namespace) -> None:
         errors.append(
             f"Mechanical gate passed while unignored dirty files were present at HEAD ({head[:10]}). Re-run `sg.py check-phase {args.phase_id}`."
         )
-    if not args.skip_review:
-        if not pstate.get("review_pass") or pstate.get("reviewed_sha") != head:
-            errors.append(f"Adversarial review not accepted at current HEAD ({head[:10]}).")
+    if not pstate.get("review_pass") or pstate.get("reviewed_sha") != head:
+        errors.append(f"Adversarial review not accepted at current HEAD ({head[:10]}).")
 
     if errors:
         payload: dict[str, Any] = {"ok": False, "phase": args.phase_id, "errors": errors}
@@ -4495,7 +4586,6 @@ def main() -> None:
 
     s = sub.add_parser("close-phase", parents=[plan_parent], help="Close phase after mechanical + review gates pass at current HEAD")
     s.add_argument("phase_id")
-    s.add_argument("--skip-review", action="store_true", dest="skip_review")
     s.add_argument(
         "--verify-polish",
         "--amend-close",
@@ -4536,6 +4626,10 @@ def main() -> None:
     s.add_argument("--list", action="store_true", dest="list_only", help="List persisted patterns and current dirty classification")
 
 
+    s = sub.add_parser("amend-phase", parents=[plan_parent], help="Approve an active contract revision and invalidate verification")
+    s.add_argument("phase_id")
+    s.add_argument("--approve", required=True, help="User-approved proposed contract hash")
+    s.add_argument("--reason", required=True)
     s = sub.add_parser("defer-phase", parents=[plan_parent], help="Mark a pending/uncommitted phase as deferred with an audit reason (unlocks next phase)")
     s.add_argument("phase_id")
     s.add_argument("--reason", required=True, help="Recorded reason for deferring/dropping this phase")
@@ -4575,6 +4669,7 @@ def main() -> None:
         "validate-manifest": cmd_validate_manifest,
         "init": cmd_init,
         "start-phase": cmd_start_phase,
+        "amend-phase": cmd_amend_phase,
         "check-gate": cmd_check_gate,
         "check-phase": cmd_check_phase,
         "review-packet": cmd_review_packet,
