@@ -97,7 +97,7 @@ def test_contract_revision_and_evidence(repo):
 def test_blind_then_compare(repo):
     plan = repo / ".specgate/plan.md"
     plan.parent.mkdir()
-    plan.write_text("## Phase p: Title\n- Blind-Review: true\n- Gate: `true`\n### R: Private criterion\n")
+    plan.write_text("## Phase p: Title\n- Blind-Review: true\n- Gate: `true`\n### REQ-1: Private criterion\n")
     assert sg(repo, ["compile-manifest", str(plan), "--no-vale"])[0] == 0
     assert sg(repo, ["init", "cold", "--manifest", ".specgate/contracts.json"])[0] == 0
     _, start = sg(repo, ["start-phase", "p"])
@@ -115,7 +115,7 @@ def test_blind_then_compare(repo):
     assert "Private criterion" in text and "No changes" in text
     report = repo / full["expected_review_json"]
     body = {"phase_id": "p", "reviewed_sha": start["start_sha"], "contract_hash": start["contract_hash"],
-            "findings": [], "traceability": [{"req_id": "R", "status": "MISSING"}]}
+            "findings": [], "traceability": [{"req_id": "REQ-1", "status": "MISSING"}]}
     report.write_text(json.dumps(body))
     accept = ["accept-review", "p", str(report)]
     assert sg(repo, accept)[0] == 2
